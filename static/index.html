@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Air3D — draw in the air, get a 3D model</title>
+<meta name="description" content="Draw in mid-air with your fingertip. A webcam, MediaPipe hand tracking and Groq turn your air sketch into an animated 3D model." />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🫧</text></svg>" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="/styles.css" />
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+
+<div id="stage">
+  <video id="cam" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <canvas id="hud"></canvas>
+  <div id="vignette"></div>
+</div>
+
+<header id="brand">
+  <div class="mark">
+    <svg viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M6 22c6 0 4-12 10-12s4 12 10 12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+      <circle cx="26" cy="22" r="2.6" fill="currentColor"/>
+    </svg>
+  </div>
+  <div>
+    <h1>Air<span>3D</span></h1>
+    <p>fingertip → geometry</p>
+  </div>
+</header>
+
+<div id="status">
+  <span class="chip" id="chip-cam"><i></i>camera</span>
+  <span class="chip" id="chip-hand"><i></i>hand</span>
+  <span class="chip" id="chip-fps"><b>0</b> fps</span>
+  <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.1 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09A1.7 1.7 0 0 0 20.96 10H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+  </button>
+</div>
+
+<aside id="panel" hidden>
+  <div class="panel-head">
+    <h2>Controls</h2>
+    <button class="icon-btn" id="btn-close-panel" aria-label="Close settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+
+  <label class="field">
+    <span>Groq API key</span>
+    <input id="key-input" type="password" placeholder="gsk_..." autocomplete="off" spellcheck="false" />
+    <small id="key-note">Stored in this browser only. Leave blank to use local mode.</small>
+  </label>
+
+  <div class="row">
+    <button class="mini" id="btn-save-key">Save key</button>
+    <button class="mini ghost" id="btn-forget-key">Forget</button>
+  </div>
+
+  <div class="divider"></div>
+
+  <label class="switch">
+    <input type="checkbox" id="opt-video" checked />
+    <span>Show camera feed</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-skeleton" checked />
+    <span>Hand skeleton</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-rotate" checked />
+    <span>Auto-rotate model</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-wire" />
+    <span>Wireframe</span>
+  </label>
+
+  <label class="field range">
+    <span>Mouse depth <b id="depth-val">0.0</b></span>
+    <input id="depth-input" type="range" min="-1" max="1" step="0.05" value="0" />
+    <small>Drawing depth used when no hand is tracked.</small>
+  </label>
+
+  <div class="divider"></div>
+  <p class="note" id="engine-note">Engine: local</p>
+</aside>
+
+<div id="legend">
+  <div><span class="gest">pinch</span> draw</div>
+  <div><span class="gest">release</span> lift pen</div>
+  <div><span class="gest">keys</span> C clear · Z undo · G generate</div>
+</div>
+
+<footer id="composer">
+  <div class="composer-inner">
+    <input id="prompt" type="text" maxlength="200" placeholder="optional hint — “make it a starship”, “a tiny house”…" />
+    <button id="btn-generate" class="primary">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4L12 3Z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z"/></svg>
+      <span>Generate 3D</span>
+    </button>
+  </div>
+  <div class="tools">
+    <button class="mini" id="btn-undo">Undo</button>
+    <button class="mini" id="btn-clear">Clear</button>
+    <button class="mini ghost" id="btn-demo">Demo sketch</button>
+    <span class="stroke-count" id="stroke-count">0 strokes</span>
+  </div>
+</footer>
+
+<section id="result" hidden>
+  <button class="icon-btn close" id="btn-close-result" aria-label="Close result">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
+  <p class="eyebrow" id="result-source">generated</p>
+  <h3 id="result-title">—</h3>
+  <p id="result-desc"></p>
+  <div class="result-actions">
+    <button class="mini" id="btn-regenerate">Re-roll</button>
+    <button class="mini" id="btn-export">Export .glb</button>
+    <button class="mini ghost" id="btn-back">Back to drawing</button>
+  </div>
+</section>
+
+<div id="toasts"></div>
+
+<div id="gate">
+  <div class="gate-card">
+    <div class="gate-glow"></div>
+    <p class="eyebrow">webcam · mediapipe · groq</p>
+    <h2>Draw in the air.<br /><span>Get a 3D model.</span></h2>
+    <p class="gate-copy">
+      Your webcam watches your fingertip. Pinch to start a stroke, move your hand
+      through the air, release to lift the pen. Press generate and Groq rebuilds
+      what you drew as a real 3D object you can orbit and export.
+    </p>
+    <div class="gate-actions">
+      <button id="btn-start-cam" class="primary">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 10.5V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-3.5l7 4.5V6l-7 4.5Z"/></svg>
+        <span>Enable camera</span>
+      </button>
+      <button id="btn-start-mouse" class="mini ghost">Draw with mouse</button>
+    </div>
+    <p class="gate-foot">Video never leaves your device — only stroke coordinates are sent to Groq.</p>
+  </div>
+</div>
+
+<div id="loader" hidden>
+  <div class="orb"></div>
+  <p id="loader-text">thinking in 3D…</p>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>
