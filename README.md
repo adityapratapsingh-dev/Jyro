@@ -60,6 +60,7 @@ Optional environment variables:
 | `GROQ_API_KEY`  | –                                         | server-side key (skips the UI)   |
 | `GROQ_MODEL`    | auto (best model your key can use)        | pin the chat model               |
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1`          | override for a mock/proxy        |
+| `RATE_LIMIT_PER_MINUTE` | `30`                              | requests per client per minute   |
 
 ```bash
 GROQ_API_KEY=gsk_... python3 serve.py
@@ -225,7 +226,48 @@ Header `X-Groq-Key: gsk_…` overrides the server key for that request.
   "ms": 812, "usage": { … }, "error": "only when Groq failed and local was used" }
 ```
 
-`GET /api/status` → `{ "server_key": bool, "model": "…", "preferred": ["…", …] }`
+`GET /api/status` → `{ "ok": true, "version": "1.1.0", "server_key": bool, "model": "…",
+"preferred": ["…", …], "limits": { … } }`
+
+`GET /healthz` → `{ "ok": true, "version": "…" }`, for uptime checks. No key, no
+secrets, cheap enough to poll every 30 s.
+
+Every request is validated before any work happens, and the failures say what is
+wrong instead of a bare status code:
+
+| status | when                                                                    |
+| ------ | ----------------------------------------------------------------------- |
+| `400`  | body is not JSON, `strokes` is not a list, a point is not `[x, y, z]`, prompt over 300 chars |
+| `404`  | unknown `/api/…` path                                                   |
+| `405`  | wrong method, with an `Allow` header                                    |
+| `413`  | body over 4 MB (the bytes are drained first, then the socket closes)    |
+| `429`  | more than 30 requests a minute from one client, with `Retry-After`      |
+| `500`  | the generator itself threw; the body carries a `request_id`             |
+
+Limits live in `air3d.LIMITS`: 16 strokes, 400 points per stroke, a 300-character
+prompt, 4 MB bodies, 30 requests per minute. Over-limit input is refused, not
+silently truncated, so a client learns it is sending too much.
+
+Groq gets a 45 s budget per request (`LIMITS["groq_seconds"]`), inside the 60 s
+function limit, and the model walk stops when the budget is gone rather than
+starting an attempt it cannot finish.
+
+### Headers
+
+The dev server and `vercel.json` send the same set: a Content-Security-Policy that
+only opens jsdelivr, Google storage, Google fonts and blob workers; `nosniff`;
+`frame-ancestors 'none'`; `Referrer-Policy: strict-origin-when-cross-origin`; and a
+`Permissions-Policy` that allows the camera and nothing else.
+
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+34 tests, stdlib only: spec sanitising, stroke parsing, request validation, the rate
+limiter, model ranking and dead-model memory, plus an HTTP test that starts the real
+handler on a random port and checks every route, status code and security header.
 
 ## Query parameters
 
@@ -236,14 +278,18 @@ Handy for sharing a look.
 ## Layout
 
 ```
-serve.py           dev server: static files + the two /api routes
-lib/air3d.py       scene-spec sanitiser, local fallback, Groq client
+serve.py           dev server: static files, /api routes, /healthz, security headers
+lib/air3d.py       scene-spec sanitiser, local fallback, Groq client, limits
+lib/http_util.py   security headers, JSON responses, body parsing, rate-limit key
 api/generate.py    serverless POST /api/generate
 api/status.py      serverless GET /api/status
-vercel.json        rewrites + function config
-static/index.html  shell, import map for three.js
+tests/             stdlib unittest suite, including an HTTP smoke test
+vercel.json        rewrites, security headers, function config
+static/index.html  shell, meta tags, import map for three.js
 static/styles.css  HUD, glass panels, gate, toasts
 static/app.js      three.js scene, tools, stroke rendering, hand tracking, model assembly
+static/icon.svg    app icon, favicon and manifest icon
+static/manifest.webmanifest
 ```
 
 Privacy: the video stream never leaves the browser. Only the stroke coordinates and

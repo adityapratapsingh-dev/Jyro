@@ -378,8 +378,10 @@ const FINISHES = ["auto", "metal", "chrome", "glass", "ceramic", "plastic", "mat
 function setTool(id, announce = true) {
   if (!TOOLS.some((t) => t.id === id)) return;
   S.tool = id;
-  for (const btn of document.querySelectorAll("#tools [data-tool]")) {
-    btn.classList.toggle("on", btn.dataset.tool === id);
+  for (const btn of document.querySelectorAll("#toolset [data-tool]")) {
+    const on = btn.dataset.tool === id;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
   if (announce) {
     const label = TOOLS.find((t) => t.id === id).label;
@@ -1719,6 +1721,38 @@ function showLoader(on) {
   }, 1400);
 }
 
+async function requestSpec(payload, attempt = 1) {
+  let res;
+  try {
+    res = await fetch("/api/generate", {
+      method: "POST",
+      signal: AbortSignal.timeout(60000),
+      headers: {
+        "Content-Type": "application/json",
+        ...(S.key ? { "X-Groq-Key": S.key } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    if (attempt < 2 && err.name !== "TimeoutError") {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return requestSpec(payload, attempt + 1);
+    }
+    throw err;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) return data;
+  if (res.status === 404) throw new Error("the generation API is not deployed (404)");
+  if (res.status === 429) {
+    throw new Error(`too many requests — try again in ${res.headers.get("Retry-After") || 60}s`);
+  }
+  if (res.status >= 500 && attempt < 2) {
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    return requestSpec(payload, attempt + 1);
+  }
+  throw new Error(data.error || `server ${res.status}`);
+}
+
 async function generate() {
   if (S.busy) return;
   if (S.drawing) endStroke();
@@ -1734,22 +1768,11 @@ async function generate() {
   const started = performance.now();
 
   try {
-    const res = await fetch("/api/generate", {
-      method: "POST",
-      signal: AbortSignal.timeout(75000),
-      headers: {
-        "Content-Type": "application/json",
-        ...(S.key ? { "X-Groq-Key": S.key } : {}),
-      },
-      body: JSON.stringify({
-        strokes: S.strokes.map((stroke) => stroke.map((p) => [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)])),
-        prompt,
-        aspect: +(glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)).toFixed(3),
-      }),
+    const data = await requestSpec({
+      strokes: S.strokes.map((stroke) => stroke.map((p) => [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)])),
+      prompt,
+      aspect: +(glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)).toFixed(3),
     });
-    if (res.status === 404) throw new Error("generation API not deployed (404)");
-    if (!res.ok) throw new Error(`server ${res.status}`);
-    const data = await res.json().catch(() => ({}));
     if (!data.spec) throw new Error(data.error || "no scene in the response");
 
     const spec = data.spec;
@@ -1764,7 +1787,7 @@ async function generate() {
       toast("Local mode — add a Groq key in settings for AI interpretation", "", 4200);
     }
   } catch (err) {
-    const msg = err.name === "TimeoutError" ? "the server did not answer in 75s" : err.message;
+    const msg = err.name === "TimeoutError" ? "the server did not answer in 60s" : err.message;
     toast(`Generation failed: ${msg}`, "err", 5200);
     speech.say("Generation failed.");
   } finally {
@@ -2213,6 +2236,27 @@ async function boot() {
   }
 }
 
+let lastErrorToast = 0;
+function reportError(what, err) {
+  console.error(what, err);
+  const now = performance.now();
+  if (now - lastErrorToast < 5000) return;
+  lastErrorToast = now;
+  toast(`${what} — see the console for details`, "err", 5000);
+}
+
+window.addEventListener("error", (event) => {
+  if (event?.error) reportError("Something broke", event.error);
+});
+window.addEventListener("unhandledrejection", (event) => {
+  reportError("Something broke", event.reason);
+});
+window.addEventListener("offline", () =>
+  toast("Offline — drawing still works, generation waits for the network", "warn", 5000)
+);
+window.addEventListener("online", () => toast("Back online", "", 2500));
+
+setTool(S.tool, false);
 boot();
 
 

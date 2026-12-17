@@ -4,8 +4,22 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Air3D — draw in the air, get a 3D model</title>
-<meta name="description" content="Draw in mid-air with your fingertip. A webcam, MediaPipe hand tracking and Groq turn your air sketch into an animated 3D model." />
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🫧</text></svg>" />
+<meta name="description" content="Draw in mid-air with your fingertip. A webcam, MediaPipe hand tracking and Groq turn your air sketch into an animated 3D model you can orbit and export." />
+<meta name="theme-color" content="#05070c" />
+<meta name="color-scheme" content="dark" />
+<link rel="canonical" href="https://jyro.vercel.app/" />
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="Air3D" />
+<meta property="og:title" content="Air3D — draw in the air, get a 3D model" />
+<meta property="og:description" content="A webcam, MediaPipe hand tracking and Groq turn your mid-air sketch into an animated 3D model." />
+<meta property="og:url" content="https://jyro.vercel.app/" />
+<meta property="og:image" content="https://jyro.vercel.app/icon.svg" />
+<meta name="twitter:card" content="summary" />
+<meta name="twitter:title" content="Air3D — draw in the air, get a 3D model" />
+<meta name="twitter:description" content="A webcam, MediaPipe hand tracking and Groq turn your mid-air sketch into an animated 3D model." />
+<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="/icon.svg" />
+<link rel="manifest" href="/manifest.webmanifest" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
@@ -20,6 +34,13 @@
 </script>
 </head>
 <body>
+
+<noscript>
+  <div class="noscript">
+    <h2>Air3D needs JavaScript</h2>
+    <p>The sketch and the 3D scene are drawn on a canvas in your browser. Enable JavaScript and reload.</p>
+  </div>
+</noscript>
 
 <div id="stage">
   <video id="cam" playsinline muted autoplay></video>
@@ -187,7 +208,7 @@
   </div>
 </footer>
 
-<section id="result" hidden>
+<section id="result" hidden aria-live="polite">
   <button class="icon-btn close" id="btn-close-result" aria-label="Close result">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
   </button>
@@ -206,7 +227,7 @@
   </div>
 </section>
 
-<div id="toasts"></div>
+<div id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
 
 <div id="gate">
   <div class="gate-card">

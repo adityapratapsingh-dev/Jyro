@@ -749,3 +749,19 @@ body.generated #legend { display: none; }
     transition-duration: 0.01ms !important;
   }
 }
+
+/* no-JS fallback: the canvas never boots, so say so instead of showing a void */
+.noscript {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-content: center;
+  gap: 10px;
+  padding: 28px;
+  text-align: center;
+  background: var(--bg);
+  color: var(--ink);
+}
+.noscript h2 { margin: 0; font-size: 22px; letter-spacing: -0.01em; }
+.noscript p { margin: 0 auto; max-width: 46ch; color: var(--dim); font-size: 14px; line-height: 1.6; }

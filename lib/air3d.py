@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import threading
 import time
 from urllib import error as urlerr
 from urllib import request as urlreq
@@ -40,6 +41,16 @@ NON_CHAT = ("whisper", "tts", "guard", "embed", "rerank", "moderation")
 
 MODEL = os.environ.get("GROQ_MODEL") or MODEL_PREFERENCE[0]
 MAX_BODY = 4 * 1024 * 1024
+VERSION = "1.1.0"
+
+LIMITS = {
+    "strokes": 16,
+    "points_per_stroke": 400,
+    "prompt_chars": 300,
+    "body_bytes": MAX_BODY,
+    "requests_per_minute": int(os.environ.get("RATE_LIMIT_PER_MINUTE", "30")),
+    "groq_seconds": 45,  # stays under the 60s function budget with room to answer
+}
 
 # per-key caches; keys are hashed so a raw key never sits in a dict
 _MODELS_SEEN = {}   # key id -> (expires, [model ids Groq serves])
@@ -552,7 +563,7 @@ def _model_missing(message: str) -> bool:
     ))
 
 
-def _groq_post(api_key, body):
+def _groq_post(api_key, body, timeout=50):
     req = urlreq.Request(
         GROQ_URL,
         data=json.dumps(body).encode(),
@@ -563,7 +574,7 @@ def _groq_post(api_key, body):
         },
     )
     try:
-        with urlreq.urlopen(req, timeout=50) as resp:
+        with urlreq.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read())
     except urlerr.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:400]
@@ -576,13 +587,13 @@ def _groq_post(api_key, body):
         raise RuntimeError(f"Groq request failed: {exc}") from exc
 
 
-def _post_adapting(api_key, body):
+def _post_adapting(api_key, body, timeout=50):
     """Send the body, dropping parameters this particular model rejects."""
     body = dict(body)
     last = None
     for _ in range(4):
         try:
-            return _groq_post(api_key, body)
+            return _groq_post(api_key, body, timeout)
         except RuntimeError as exc:
             last = exc
             msg = str(exc).lower()
@@ -611,7 +622,7 @@ def _extract_json(text: str) -> dict:
     return json.loads(text[start:end + 1])
 
 
-def groq_spec(api_key, strokes, prompt, aspect):
+def groq_spec(api_key, strokes, prompt, aspect, deadline=None):
     user = describe_strokes(strokes, aspect)
     if prompt.strip():
         user += f"\n\nUser's words: {prompt.strip()[:300]}"
@@ -625,6 +636,11 @@ def groq_spec(api_key, strokes, prompt, aspect):
 
     failures = []
     for model in models[:5]:
+        # one model must not eat the whole budget and leave nothing for an answer
+        left = LIMITS["groq_seconds"] if deadline is None else deadline - time.time()
+        if left < 6:
+            failures.append("ran out of time before a model answered")
+            break
         body = {
             "model": model,
             "messages": [
@@ -636,7 +652,7 @@ def groq_spec(api_key, strokes, prompt, aspect):
             "response_format": {"type": "json_object"},
         }
         try:
-            payload = _post_adapting(api_key, body)
+            payload = _post_adapting(api_key, body, timeout=min(50, max(5, left)))
             text = (payload["choices"][0]["message"].get("content") or "")
             spec = normalize_spec(_extract_json(text))
         except RuntimeError as exc:
@@ -669,6 +685,65 @@ def groq_spec(api_key, strokes, prompt, aspect):
 # entry points shared by the dev server and the serverless functions
 # --------------------------------------------------------------------------
 
+def validate_request(data) -> str:
+    """Empty string when the body is well formed, otherwise what is wrong."""
+    if not isinstance(data, dict):
+        return "body must be a JSON object"
+    strokes = data.get("strokes")
+    if strokes is not None:
+        if not isinstance(strokes, list):
+            return "strokes must be a list"
+        if len(strokes) > LIMITS["strokes"]:
+            return f"too many strokes (max {LIMITS['strokes']})"
+        for index, stroke in enumerate(strokes):
+            if not isinstance(stroke, list):
+                return f"stroke {index} must be a list of points"
+            if len(stroke) > LIMITS["points_per_stroke"]:
+                return f"stroke {index} has too many points (max {LIMITS['points_per_stroke']})"
+            for point in stroke:
+                if not isinstance(point, (list, tuple)) or len(point) < 3:
+                    return f"stroke {index} has a point without x, y and z"
+                if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in point[:3]):
+                    return f"stroke {index} has a point that is not numeric"
+    prompt = data.get("prompt")
+    if prompt is not None and not isinstance(prompt, str):
+        return "prompt must be text"
+    if isinstance(prompt, str) and len(prompt) > LIMITS["prompt_chars"]:
+        return f"prompt is too long (max {LIMITS['prompt_chars']} characters)"
+    aspect = data.get("aspect")
+    if aspect is not None and (not isinstance(aspect, (int, float)) or isinstance(aspect, bool)):
+        return "aspect must be a number"
+    return ""
+
+
+class RateLimiter:
+    """Sliding window per client. Small, in-process, good enough for one function."""
+
+    def __init__(self, limit: int, window: float = 60.0):
+        self.limit = max(1, int(limit))
+        self.window = float(window)
+        self._hits: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, client: str) -> tuple[bool, int]:
+        """(allowed, retry_after_seconds)."""
+        now = time.monotonic()
+        cutoff = now - self.window
+        with self._lock:
+            if len(self._hits) > 4096:  # a spray of clients must not grow the map
+                self._hits = {k: v for k, v in self._hits.items() if v and v[-1] > cutoff}
+            hits = [t for t in self._hits.get(client, ()) if t > cutoff]
+            if len(hits) >= self.limit:
+                self._hits[client] = hits
+                return False, max(1, int(self.window - (now - hits[0])) + 1)
+            hits.append(now)
+            self._hits[client] = hits
+            return True, 0
+
+
+LIMITER = RateLimiter(LIMITS["requests_per_minute"])
+
+
 def parse_strokes(raw) -> list:
     strokes = []
     if not isinstance(raw, list):
@@ -690,23 +765,33 @@ def parse_strokes(raw) -> list:
 def status_payload() -> dict:
     override = (os.environ.get("GROQ_MODEL") or "").strip()
     return {
+        "ok": True,
+        "version": VERSION,
         "server_key": bool(os.environ.get("GROQ_API_KEY")),
         "model": override or MODEL,
         "preferred": MODEL_PREFERENCE[:4],
+        "limits": {
+            "strokes": LIMITS["strokes"],
+            "points_per_stroke": LIMITS["points_per_stroke"],
+            "prompt_chars": LIMITS["prompt_chars"],
+            "requests_per_minute": LIMITS["requests_per_minute"],
+        },
     }
 
 
 def generate_payload(data: dict, header_key: str = "") -> dict:
     """Strokes in, scene spec out. Never raises: Groq failures fall back to local."""
     strokes = parse_strokes(data.get("strokes"))
-    prompt = str(data.get("prompt") or "")[:300]
+    prompt = str(data.get("prompt") or "")[:LIMITS["prompt_chars"]]
     aspect = _num(data.get("aspect"), 1.6, 0.2, 5.0)
     key = (header_key or os.environ.get("GROQ_API_KEY") or "").strip()
 
     started = time.time()
     if key:
         try:
-            spec, usage, model = groq_spec(key, strokes, prompt, aspect)
+            spec, usage, model = groq_spec(
+                key, strokes, prompt, aspect, deadline=started + LIMITS["groq_seconds"]
+            )
             return {
                 "spec": spec,
                 "source": "groq",
