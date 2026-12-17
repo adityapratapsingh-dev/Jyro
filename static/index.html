@@ -235,7 +235,7 @@
 <div id="loader" hidden>
   <div class="orb"></div>
   <p id="loader-text">thinking in 3D…</p>
-  <button id="btn-loader-cancel" class="mini ghost" hidden>Use the mouse instead</button>
+  <button id="btn-loader-cancel" class="mini" hidden>Skip the camera · draw with the mouse</button>
 </div>
 
 <script>
@@ -245,8 +245,9 @@
     var err = document.getElementById("gate-err");
     if (!err) return;
     err.hidden = false;
+    err.dataset.watchdog = "1";
     err.textContent =
-      "The 3D engine didn't load. An ad-blocker or firewall is probably blocking cdn.jsdelivr.net — allow it and reload.";
+      "Still fetching the 3D engine. If this does not finish, an ad-blocker or firewall is blocking cdn.jsdelivr.net — allow it and reload.";
   }, 9000);
 </script>
 <script type="module" src="/app.js"></script>

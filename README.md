@@ -20,7 +20,14 @@ webcam ──▶ MediaPipe HandLandmarker ──▶ 3D stroke polylines ──�
 ```bash
 python3 serve.py             # no dependencies, stdlib only
 # open http://localhost:12000
+# open http://localhost:12000/?mouse   to skip the camera and draw with the mouse
 ```
+
+If the start button seems to sit there, the line under the spinner tells you which
+step it is on and how long it has been there — `camera · 9s · waiting for the camera
+prompt` means the browser is waiting for you to allow the camera. The button under it
+skips the camera and hands you the mouse, and every step gives up on its own: 25 s for
+the camera, 75 s for the hand model.
 
 ## Deploy on Vercel
 

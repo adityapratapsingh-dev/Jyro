@@ -638,7 +638,18 @@ body.generated #legend { display: none; }
 #loader button {
   pointer-events: auto;
   margin-top: 6px;
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(125, 249, 255, 0.35);
+  background: rgba(125, 249, 255, 0.1);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  cursor: pointer;
 }
+#loader button:hover { background: rgba(125, 249, 255, 0.2); }
 #loader p {
   margin: 0;
   font-family: var(--mono);
