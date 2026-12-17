@@ -7,12 +7,12 @@ api/ provide, so `python3 serve.py` behaves like the deployed site.
 
 from __future__ import annotations
 
-import json
 import os
+import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from lib import air3d
+from lib import air3d, http_util
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -20,7 +20,8 @@ PORT = air3d.PORT
 
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "air3d/1.0"
+    server_version = f"air3d/{air3d.VERSION}"
+    protocol_version = "HTTP/1.1"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(STATIC), **kwargs)
@@ -29,44 +30,64 @@ class Handler(SimpleHTTPRequestHandler):
         print(f"[air3d] {self.address_string()} {fmt % args}")
 
     def end_headers(self):
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if self.path.startswith("/api/"):
-            self.send_header("Cache-Control", "no-store")
+        for name, value in http_util.base_headers().items():
+            self.send_header(name, value)
+        self.send_header(
+            "Cache-Control", "no-store" if self.path.startswith("/api/") else "no-cache"
+        )
         super().end_headers()
 
-    def _json(self, code, payload):
-        data = json.dumps(payload).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+    def _json(self, code, payload, extra=None):
+        http_util.send_json(self, code, payload, extra)
 
     def do_GET(self):
-        if self.path == "/api/status":
+        path = self.path.split("?")[0]
+        if path == "/healthz":
+            return self._json(200, {"ok": True, "version": air3d.VERSION})
+        if path == "/api/status":
             return self._json(200, air3d.status_payload())
-        if self.path in ("/", ""):
+        if path.startswith("/api/"):
+            return self._json(404, {"error": "no such endpoint"})
+        if path in ("/", ""):
             self.path = "/index.html"
         return super().do_GET()
 
     def do_POST(self):
-        if self.path != "/api/generate":
-            return self._json(404, {"error": "not found"})
+        path = self.path.split("?")[0]
+        if path != "/api/generate":
+            if path.startswith("/api/"):
+                return self._json(404, {"error": "no such endpoint"})
+            return self._json(405, {"error": "method not allowed"})
+        allowed, retry = air3d.LIMITER.allow(http_util.client_id(self))
+        if not allowed:
+            return self._json(
+                429, {"error": f"too many requests, try again in {retry}s"}, {"Retry-After": str(retry)}
+            )
+        payload, error, status = http_util.read_json(self, air3d.MAX_BODY)
+        if error:
+            return self._json(status, {"error": error})
+        problem = air3d.validate_request(payload)
+        if problem:
+            return self._json(400, {"error": problem})
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > air3d.MAX_BODY:
-                return self._json(413, {"error": "payload too large"})
-            data = json.loads(self.rfile.read(length))
+            body = air3d.generate_payload(payload, self.headers.get("X-Groq-Key") or "")
         except Exception:
-            return self._json(400, {"error": "bad json"})
-        return self._json(200, air3d.generate_payload(data, self.headers.get("X-Groq-Key") or ""))
+            rid = http_util.request_id()
+            traceback.print_exc()
+            return self._json(500, {"error": "the scene generator crashed", "request_id": rid})
+        return self._json(200, body)
+
+    def _not_allowed(self):
+        self._json(405, {"error": "method not allowed"}, {"Allow": "GET, HEAD, POST"})
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _not_allowed
 
 
 def main():
     STATIC.mkdir(exist_ok=True)
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[air3d] http://0.0.0.0:{PORT}  model={air3d.MODEL}  "
-          f"server_key={'yes' if os.environ.get('GROQ_API_KEY') else 'no'}")
+    print(f"[air3d] http://0.0.0.0:{PORT}  version={air3d.VERSION}  "
+          f"model={air3d.MODEL}  server_key={'yes' if os.environ.get('GROQ_API_KEY') else 'no'}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -378,8 +378,10 @@ const FINISHES = ["auto", "metal", "chrome", "glass", "ceramic", "plastic", "mat
 function setTool(id, announce = true) {
   if (!TOOLS.some((t) => t.id === id)) return;
   S.tool = id;
-  for (const btn of document.querySelectorAll("#tools [data-tool]")) {
-    btn.classList.toggle("on", btn.dataset.tool === id);
+  for (const btn of document.querySelectorAll("#toolset [data-tool]")) {
+    const on = btn.dataset.tool === id;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
   if (announce) {
     const label = TOOLS.find((t) => t.id === id).label;
@@ -802,6 +804,26 @@ let handLandmarker = null;
 let lastVideoTime = -1;
 let camStream = null;
 
+function cameraReason(err) {
+  switch (err?.name) {
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+      return "camera permission was blocked";
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+      return "no camera found";
+    case "NotReadableError":
+    case "TrackStartError":
+      return "the camera is busy in another app";
+    case "OverconstrainedError":
+      return "the camera rejected the requested video mode";
+    case "SecurityError":
+      return "camera access needs https";
+    default:
+      return err?.message || "camera failed to start";
+  }
+}
+
 async function initCamera() {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("no camera API");
   const wide = {
@@ -824,11 +846,20 @@ async function initCamera() {
   }
   await tuneTrack();
   video.srcObject = camStream;
-  await video.play();
-  await new Promise((resolve) => {
-    if (video.readyState >= 2) return resolve();
-    video.onloadedmetadata = () => resolve();
-  });
+  await video.play().catch(() => {});
+  // loadedmetadata can fire before this line runs, so listen for data instead
+  // and cap the wait: a stream that never delivers must not stall the loader.
+  if (video.readyState < 2) {
+    await new Promise((resolve) => {
+      const done = () => {
+        video.removeEventListener("loadeddata", done);
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 4000);
+      video.addEventListener("loadeddata", done);
+    });
+  }
 }
 
 async function tuneTrack() {
@@ -1690,6 +1721,38 @@ function showLoader(on) {
   }, 1400);
 }
 
+async function requestSpec(payload, attempt = 1) {
+  let res;
+  try {
+    res = await fetch("/api/generate", {
+      method: "POST",
+      signal: AbortSignal.timeout(60000),
+      headers: {
+        "Content-Type": "application/json",
+        ...(S.key ? { "X-Groq-Key": S.key } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    if (attempt < 2 && err.name !== "TimeoutError") {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return requestSpec(payload, attempt + 1);
+    }
+    throw err;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) return data;
+  if (res.status === 404) throw new Error("the generation API is not deployed (404)");
+  if (res.status === 429) {
+    throw new Error(`too many requests — try again in ${res.headers.get("Retry-After") || 60}s`);
+  }
+  if (res.status >= 500 && attempt < 2) {
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    return requestSpec(payload, attempt + 1);
+  }
+  throw new Error(data.error || `server ${res.status}`);
+}
+
 async function generate() {
   if (S.busy) return;
   if (S.drawing) endStroke();
@@ -1705,22 +1768,11 @@ async function generate() {
   const started = performance.now();
 
   try {
-    const res = await fetch("/api/generate", {
-      method: "POST",
-      signal: AbortSignal.timeout(75000),
-      headers: {
-        "Content-Type": "application/json",
-        ...(S.key ? { "X-Groq-Key": S.key } : {}),
-      },
-      body: JSON.stringify({
-        strokes: S.strokes.map((stroke) => stroke.map((p) => [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)])),
-        prompt,
-        aspect: +(glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)).toFixed(3),
-      }),
+    const data = await requestSpec({
+      strokes: S.strokes.map((stroke) => stroke.map((p) => [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)])),
+      prompt,
+      aspect: +(glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)).toFixed(3),
     });
-    if (res.status === 404) throw new Error("generation API not deployed (404)");
-    if (!res.ok) throw new Error(`server ${res.status}`);
-    const data = await res.json().catch(() => ({}));
     if (!data.spec) throw new Error(data.error || "no scene in the response");
 
     const spec = data.spec;
@@ -1735,7 +1787,7 @@ async function generate() {
       toast("Local mode — add a Groq key in settings for AI interpretation", "", 4200);
     }
   } catch (err) {
-    const msg = err.name === "TimeoutError" ? "the server did not answer in 75s" : err.message;
+    const msg = err.name === "TimeoutError" ? "the server did not answer in 60s" : err.message;
     toast(`Generation failed: ${msg}`, "err", 5200);
     speech.say("Generation failed.");
   } finally {
@@ -2079,35 +2131,45 @@ async function start(mode) {
   S.cancelled = false;
   showLoader(true);
   clearInterval(loaderTimer); // the start flow writes its own progress text
-  loaderText.textContent = "starting camera…";
   loaderCancel.hidden = false;
 
+  // Every stage says what it is doing, for how long, and what to do about it.
+  // A camera prompt left unanswered used to look like a frozen page.
   const began = performance.now();
-  let stage = "starting camera";
-  const ticker = setInterval(() => {
-    if (stage === "download") return;
+  let stage = "camera";
+  let detail = "";
+  const paint = () => {
     const s = Math.round((performance.now() - began) / 1000);
-    loaderText.textContent = `${stage}… ${s}s`;
-  }, 500);
+    let hint = "";
+    if (stage === "camera" && s >= 18) hint = " · allow it, or use the mouse";
+    else if (stage === "camera" && s >= 8) hint = " · waiting for the camera prompt";
+    else if (stage === "hand model" && s >= 25) hint = " · slow network, the mouse works too";
+    loaderText.textContent = `${stage}${detail ? " · " + detail : ""} · ${s}s${hint}`;
+  };
+  const enter = (next, info = "") => {
+    stage = next;
+    detail = info;
+    paint();
+  };
+  paint();
+  const ticker = setInterval(paint, 500);
 
   try {
-    await withTimeout(initCamera(), 60000, "camera");
+    await withTimeout(initCamera(), 25000, "camera");
     if (S.cancelled) return;
     if (S.camRes) $("chip-cam").lastChild.textContent = S.camRes.replace("x", "×");
 
-    stage = "download";
-    loaderText.textContent = "downloading hand model…";
+    enter("hand model", "0%");
     await withTimeout(
       initHands((got, total) => {
-        loaderText.textContent = `downloading hand model… ${Math.round((got / total) * 100)}%`;
+        detail = `${Math.round((got / total) * 100)}%`;
       }),
-      120000,
+      75000,
       "hand model"
     );
     if (S.cancelled) return;
 
-    stage = "starting tracker";
-    loaderText.textContent = "starting tracker…";
+    enter("tracker");
     showLoader(false);
     toast("Hand tracking ready — pinch to draw, point at the side buttons to undo or clear", "", 4200);
     speech.say("Hand tracking ready. Pinch to draw. Point at the side buttons to undo or clear.");
@@ -2118,11 +2180,9 @@ async function start(mode) {
     S.mode = "pointer";
     document.body.classList.add("mouse-mode");
     $("chip-cam").classList.remove("on");
-    toast(
-      navigator.mediaDevices ? `Camera/hand model unavailable (${err.message}) — using mouse` : "No camera — using mouse",
-      "warn",
-      6000
-    );
+    refreshQuickbar();
+    const reason = navigator.mediaDevices ? cameraReason(err) : "no camera";
+    toast(`Camera off — ${reason}. Drawing with the mouse.`, "warn", 7000);
   } finally {
     clearInterval(ticker);
     loaderCancel.hidden = true;
@@ -2146,6 +2206,12 @@ $("btn-start-mouse").addEventListener("click", () => start("pointer"));
 async function boot() {
   window.__air3dReady = true;
   clearTimeout(window.__air3dWatchdog);
+  const gateErr = $("gate-err");
+  if (gateErr?.dataset.watchdog) {
+    gateErr.hidden = true;
+    gateErr.textContent = "";
+    delete gateErr.dataset.watchdog;
+  }
   resize();
   applyKeyState();
   const q = new URLSearchParams(location.search);
@@ -2153,6 +2219,7 @@ async function boot() {
     S.finish = q.get("finish");
     $("opt-finish").value = S.finish;
   }
+  if (q.has("mouse")) start("pointer"); // ?mouse skips the gate for a quick demo
   requestAnimationFrame(animate);
   loadSketch();
   if (new URLSearchParams(location.search).has("debug")) {
@@ -2169,6 +2236,27 @@ async function boot() {
   }
 }
 
+let lastErrorToast = 0;
+function reportError(what, err) {
+  console.error(what, err);
+  const now = performance.now();
+  if (now - lastErrorToast < 5000) return;
+  lastErrorToast = now;
+  toast(`${what} — see the console for details`, "err", 5000);
+}
+
+window.addEventListener("error", (event) => {
+  if (event?.error) reportError("Something broke", event.error);
+});
+window.addEventListener("unhandledrejection", (event) => {
+  reportError("Something broke", event.reason);
+});
+window.addEventListener("offline", () =>
+  toast("Offline — drawing still works, generation waits for the network", "warn", 5000)
+);
+window.addEventListener("online", () => toast("Back online", "", 2500));
+
+setTool(S.tool, false);
 boot();
 
 

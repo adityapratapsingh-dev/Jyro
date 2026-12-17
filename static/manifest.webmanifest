@@ -1,0 +1,12 @@
+{
+  "name": "Air3D — draw in the air",
+  "short_name": "Air3D",
+  "description": "Draw in mid-air with your fingertip and get an animated 3D model.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#05070c",
+  "theme_color": "#05070c",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
