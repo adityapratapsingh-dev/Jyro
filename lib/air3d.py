@@ -22,6 +22,7 @@ MAX_BODY = 4 * 1024 * 1024
 SHAPES = {
     "box", "sphere", "cylinder", "cone", "torus", "capsule", "icosahedron",
     "dodecahedron", "octahedron", "tetrahedron", "ring", "stroke",
+    "lathe", "extrude",
 }
 ANIMATIONS = {"spin", "bob", "pulse", "float", "none"}
 MATERIALS = {
@@ -116,6 +117,27 @@ def normalize_spec(raw: dict, fallback_title: str = "Untitled form") -> dict:
                 continue
             obj["points"] = clean
             obj["radius"] = _num(item.get("radius"), 0.06, 0.005, 0.6)
+        elif shape == "lathe":
+            clean = []
+            prof = item.get("profile")
+            if isinstance(prof, list):
+                for p in prof[:26]:
+                    if isinstance(p, (list, tuple)) and len(p) >= 2:
+                        clean.append([_num(p[0], 0, 0, 8), _num(p[1], 0, -8, 8)])
+            if len(clean) < 2:
+                continue
+            obj["profile"] = clean
+        elif shape == "extrude":
+            clean = []
+            prof = item.get("profile")
+            if isinstance(prof, list):
+                for p in prof[:48]:
+                    if isinstance(p, (list, tuple)) and len(p) >= 2:
+                        clean.append([_num(p[0], 0, -8, 8), _num(p[1], 0, -8, 8)])
+            if len(clean) < 3:
+                continue
+            obj["profile"] = clean
+            obj["depth"] = _num(item.get("depth"), 0.35, 0.02, 4.0)
         elif min(obj["scale"]) < 0.02:
             continue  # a sliver like this only wrecks the framing
         objects.append(obj)
@@ -166,8 +188,39 @@ def _perimeter(pts):
     return sum(_dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
 
 
+def _revolve_profile(strokes, cx, min_y, max_y, levels=22):
+    """Turn the drawn silhouette into a lathe profile: at each height, how far
+    the sketch reaches from its centre line."""
+    height = max(max_y - min_y, 0.2)
+    band = height / levels
+    radii = []
+    for i in range(levels + 1):
+        y = min_y + band * i
+        near = [abs(p[0] - cx) for s in strokes for p in s if abs(p[1] - y) <= band]
+        radii.append(max(near) if near else None)
+
+    known = [i for i, r in enumerate(radii) if r is not None]
+    if len(known) < 2:
+        return []
+    for i in range(len(radii)):
+        if radii[i] is None:
+            closest = min(known, key=lambda k: abs(k - i))
+            radii[i] = radii[closest]
+
+    smoothed = []
+    for i in range(len(radii)):
+        window = radii[max(0, i - 1): i + 2]
+        smoothed.append(max(0.02, sum(window) / len(window)))
+
+    return [[round(r, 3), round(min_y + band * i, 3)] for i, r in enumerate(smoothed)]
+
+
 def local_spec(strokes, prompt: str = "") -> dict:
-    """Extrude the sketch into glowing tubes and dress it with primitives."""
+    """Revolve the sketch into a solid, then dress it with a plinth and accents.
+
+    The lathe is the point: a silhouette drawn in the air becomes a vase, lamp
+    or bottle shape rather than a cloud of floating primitives.
+    """
     seed = 0
     for stroke in strokes:
         for p in stroke:
@@ -179,104 +232,122 @@ def local_spec(strokes, prompt: str = "") -> dict:
         cx = sum(p[0] for p in flat) / len(flat)
         cy = sum(p[1] for p in flat) / len(flat)
         min_y = min(p[1] for p in flat)
+        max_y = max(p[1] for p in flat)
         width = max(p[0] for p in flat) - min(p[0] for p in flat)
-        height = max(p[1] for p in flat) - min(p[1] for p in flat)
+        height = max_y - min_y
     else:
-        cx, cy, min_y, width, height = 0.0, 0.6, -1.0, 4.0, 3.0
+        cx, cy, min_y, max_y, width, height = 0.0, 0.6, -1.6, 1.8, 2.4, 3.4
 
-    span = max(width, height, 0.5)
+    span = max(width, height, 0.8)
     objects = []
 
-    for i, stroke in enumerate(strokes[:14]):
+    profile = _revolve_profile(strokes, cx, min_y, max_y) if strokes else []
+    if profile:
+        body = [[0.02, profile[0][1]]] + profile + [[0.02, profile[-1][1]]]
+        objects.append({
+            "shape": "lathe",
+            "profile": body,
+            "pos": [round(cx, 3), 0, 0],
+            "rot": [0, 0, 0],
+            "scale": [1, 1, 1],
+            "color": palette[0],
+            "metalness": 0.25,
+            "roughness": 0.32,
+            "emissive": palette[0],
+            "emissiveIntensity": 0.12,
+            "opacity": 1.0,
+            "material": "ceramic",
+        })
+        rim_r = profile[-1][0]
+        rim_y = profile[-1][1]
+        objects.append({
+            "shape": "torus",
+            "pos": [round(cx, 3), round(rim_y, 3), 0],
+            "rot": [math.pi / 2, 0, 0],
+            "scale": [round(rim_r * 2.05, 3), round(rim_r * 2.05, 3), round(rim_r * 2.05, 3)],
+            "color": palette[1],
+            "metalness": 0.95,
+            "roughness": 0.18,
+            "emissive": palette[1],
+            "emissiveIntensity": 0.35,
+            "opacity": 1.0,
+            "material": "metal",
+        })
+        base_r = max(profile[0][0], span * 0.18)
+        objects.append({
+            "shape": "cylinder",
+            "pos": [round(cx, 3), round(min_y - 0.12, 3), 0],
+            "rot": [0, 0, 0],
+            "scale": [round(base_r * 2.3, 3), 0.18, round(base_r * 2.3, 3)],
+            "color": "#0d141c",
+            "metalness": 0.3,
+            "roughness": 0.75,
+            "emissive": "#000000",
+            "emissiveIntensity": 0,
+            "opacity": 1.0,
+            "material": "stone",
+        })
+
+    # the drawing itself, kept as a glowing echo behind the solid
+    for i, stroke in enumerate(strokes[:10]):
         if len(stroke) < 2:
             continue
-        perimeter = _perimeter(stroke)
-        closed = _dist(stroke[0], stroke[-1]) < 0.18 * max(perimeter, 0.001)
-        radius = max(0.03, min(0.11, span * 0.016))
         objects.append({
             "shape": "stroke",
             "points": [[round(v, 3) for v in p[:3]] for p in stroke[:MAX_STROKE_POINTS]],
-            "radius": radius,
-            "pos": [0, 0, 0],
+            "radius": max(0.02, min(0.05, span * 0.008)),
+            "pos": [0, 0, -1.7],
             "rot": [0, 0, 0],
             "scale": [1, 1, 1],
             "color": palette[i % len(palette)],
-            "metalness": 0.6,
-            "roughness": 0.25,
+            "metalness": 0.4,
+            "roughness": 0.3,
             "emissive": palette[i % len(palette)],
-            "emissiveIntensity": 0.9,
+            "emissiveIntensity": 0.85,
             "opacity": 1.0,
             "material": "neon",
         })
-        if closed and perimeter > span * 1.4:
-            objects.append({
-                "shape": "ring",
-                "pos": [round(cx, 3), round(cy, 3), -1.2],
-                "rot": [0, 0, 0],
-                "scale": [span * 0.75, span * 0.75, 1],
-                "color": palette[(i + 1) % len(palette)],
-                "metalness": 0.3,
-                "roughness": 0.4,
-                "emissive": palette[(i + 1) % len(palette)],
-                "emissiveIntensity": 0.9,
-                "opacity": 0.35,
-                "material": "neon",
-            })
 
-    base_y = min_y - span * 0.28
-    objects.append({
-        "shape": "cylinder",
-        "pos": [round(cx, 3), round(base_y, 3), 0],
-        "rot": [0, 0, 0],
-        "scale": [span * 0.42, 0.16, span * 0.42],
-        "color": "#101820",
-        "metalness": 0.4,
-        "roughness": 0.4,
-        "emissive": palette[0],
-        "emissiveIntensity": 0.1,
-        "opacity": 1.0,
-        "material": "stone",
-    })
-    objects.append({
-        "shape": "torus",
-        "pos": [round(cx, 3), round(base_y + 0.02, 3), 0],
-        "rot": [math.pi / 2, 0, 0],
-        "scale": [span * 0.44, span * 0.44, span * 0.44],
-        "color": palette[0],
-        "metalness": 0.5,
-        "roughness": 0.25,
-        "emissive": palette[0],
-        "emissiveIntensity": 0.3,
-        "opacity": 1.0,
-        "material": "metal",
-    })
-
-    accents = ["glass", "chrome", "hologram"]
-    for i in range(3):
-        angle = (i / 3) * math.tau + 0.6
+    if not profile:
         objects.append({
             "shape": "icosahedron",
-            "pos": [round(cx + math.cos(angle) * span * 0.75, 3),
-                    round(cy + math.sin(angle) * span * 0.5, 3),
-                    round(-0.9 - i * 0.25, 3)],
+            "pos": [round(cx, 3), round(cy, 3), 0],
+            "rot": [0, 0, 0],
+            "scale": [span * 0.5, span * 0.5, span * 0.5],
+            "color": palette[0],
+            "metalness": 0.6,
+            "roughness": 0.25,
+            "emissive": palette[0],
+            "emissiveIntensity": 0.6,
+            "opacity": 1.0,
+            "material": "metal",
+        })
+
+    for i in range(2):
+        angle = (i / 2) * math.tau + 0.7
+        objects.append({
+            "shape": "icosahedron",
+            "pos": [round(cx + math.cos(angle) * span * 0.62, 3),
+                    round(cy + math.sin(angle) * span * 0.42, 3),
+                    round(-0.8 - i * 0.3, 3)],
             "rot": [0.4 * i, 0.7 * i, 0],
-            "scale": [0.3, 0.3, 0.3],
+            "scale": [0.16, 0.16, 0.16],
             "color": palette[(i + 2) % len(palette)],
             "metalness": 0.5,
             "roughness": 0.3,
             "emissive": palette[(i + 2) % len(palette)],
-            "emissiveIntensity": 1.8,
+            "emissiveIntensity": 1.4,
             "opacity": 1.0,
-            "material": accents[i % len(accents)],
+            "material": "hologram" if i else "glass",
         })
 
     return normalize_spec({
-        "title": (prompt.strip()[:40] or "Extruded sketch"),
-        "description": "Local mode: your strokes, extruded into a glowing wireframe "
-                       "and mounted on a plinth. Add a Groq key for AI interpretation.",
+        "title": (prompt.strip()[:40] or "Revolved sketch"),
+        "description": "Local mode: your silhouette revolved into a solid, with your "
+                       "lines kept as a neon echo. Add a Groq key for real interpretation.",
         "palette": palette,
         "objects": objects,
-        "animation": {"type": "spin", "speed": 0.6},
+        "animation": {"type": "spin", "speed": 0.55},
     })
 
 
@@ -284,14 +355,14 @@ def local_spec(strokes, prompt: str = "") -> dict:
 # Groq
 # --------------------------------------------------------------------------
 
-SYSTEM_PROMPT = """You are AIR3D, a 3D form designer. A user drew with their fingertip in
-mid-air, tracked by a webcam. You receive those polylines as 3D points plus a
-short text hint, and you return ONE JSON object that rebuilds the drawing as a
-stylised 3D model.
+SYSTEM_PROMPT = """You are AIR3D, a 3D modeller. A user drew with their fingertip in
+mid-air, tracked by a webcam. You receive those polylines as 3D points plus an
+optional text hint, and you return ONE JSON object that rebuilds the drawing as
+a recognisable, solid-looking 3D model.
 
-Coordinate space: metres-ish units, x right, y up, z toward the viewer, origin
-at the centre of the drawing frame, visible frame ~8 units tall. Stay within
-+/-4 units on every axis.
+Coordinate space: metres-ish units, x right, y up, z toward the viewer, origin at
+the centre of the drawing frame, visible frame ~8 units tall. Stay within +/-4
+units on every axis.
 
 Response schema (JSON only, no prose):
 {
@@ -300,35 +371,50 @@ Response schema (JSON only, no prose):
   "palette": ["#rrggbb", ...],
   "objects": [
     {
-      "shape": "box|sphere|cylinder|cone|torus|capsule|icosahedron|dodecahedron|octahedron|tetrahedron|ring|stroke",
+      "shape": "box|sphere|cylinder|cone|torus|capsule|icosahedron|dodecahedron|octahedron|tetrahedron|ring|stroke|lathe|extrude",
       "pos": [x, y, z],
       "rot": [rx, ry, rz],          // radians
-      "scale": [sx, sy, sz],        // unit-ish base geometry, so scale = size
+      "scale": [sx, sy, sz],        // size of the unit base geometry
       "color": "#rrggbb",
       "metalness": 0.0-1.0,
       "roughness": 0.0-1.0,
       "emissive": "#rrggbb",
       "emissiveIntensity": 0.0-3.0,
       "opacity": 0.05-1.0,
-      "material": "metal|chrome|glass|ceramic|plastic|matte|neon|stone|hologram|velvet"
+      "material": "metal|chrome|glass|ceramic|plastic|matte|neon|stone|hologram|velvet",
+
+      // shape "lathe": revolve a profile around the Y axis. Profile points are
+      // [radius, y] in local units, bottom first, radius 0 closes the solid.
+      // This is how you make vases, bottles, cups, lamps, bells, rockets, pots,
+      // chess pieces, helmets, tree trunks, bowls.
+      "profile": [[0, 0], [0.4, 0.2], [0.6, 1.2], [0.3, 2.0], [0, 2.1]],
+
+      // shape "extrude": a flat outline [x, y] pushed out by "depth".
+      // This is how you make plates, wings, blades, signs, gears, letters,
+      // guitar bodies, leaves, fins.
+      "profile": [[-1, -0.4], [1, -0.4], [1, 0.4], [-1, 0.4]],
+      "depth": 0.3
     }
   ],
   "animation": {"type": "spin|bob|pulse|float|none", "speed": 0.1-3}
 }
 
 Rules:
-- 6 to 32 objects. Every object needs shape, pos and scale; fill the rest sensibly.
-- Recognise the sketch: a house gets walls and a roof, a face gets eyes, a spiral
-  gets a helix. If it is abstract, build a balanced sculpture that echoes it.
-- Use "stroke" objects ({"shape":"stroke","points":[[x,y,z],...],"radius":0.05})
-  to trace the user's own lines when fidelity matters. You may reuse the given
-  points verbatim.
-- Build volume around the sketch, do not just flatten it: offset parts in z.
-- Use a deliberate 3-5 colour palette and a MIX of materials: metal or chrome for
-  structure, glass or hologram for highlights, ceramic or plastic for body, stone
-  for the base, neon for accents. Vary them, do not paint everything the same.
-- Keep it elegant, not a pile of random cubes.
-- If the sketch is empty, invent something from the text hint.
+- 12 to 40 objects. Every object needs shape, pos and scale; fill the rest sensibly.
+- Build ONE recognisable thing, not an abstract pile. If the sketch is a face,
+  make a head with eyes, brows, nose, mouth. If it is a house, make walls, a roof,
+  a door, windows, a chimney. If it is a spiral, make a spring, a shell or a coil.
+- Get proportions right. A bottle is ~1 wide to ~3 tall, a chair seat sits at 45%
+  of its height, a car is ~2 long to 0.8 tall, wheels are ~1/4 of the body length.
+  Parts must touch or overlap so the model reads as one solid object.
+- Prefer lathe for anything rotationally symmetric and extrude for flat panels.
+  Use box/cylinder/sphere for structure, torus for rims and rings.
+- Use mirror symmetry: place pairs at +x and -x with the same scale.
+- Palette of 3-5 colours. Mix materials: metal or chrome for structure, glass or
+  ceramic for body, stone or matte for the base, neon or hologram only as accents.
+- Use "stroke" objects ({"shape":"stroke","points":[[x,y,z],...],"radius":0.04})
+  only when the user's own line is the subject; you may reuse the given points.
+- If the sketch is empty, invent the thing named in the hint.
 Return the JSON object only."""
 
 
@@ -396,7 +482,7 @@ def groq_spec(api_key, strokes, prompt, aspect):
             {"role": "user", "content": user},
         ],
         "temperature": 0.7,
-        "max_tokens": 3200,
+        "max_tokens": 4096,
         "response_format": {"type": "json_object"},
     }
     try:
