@@ -86,7 +86,11 @@
   </label>
   <label class="switch">
     <input type="checkbox" id="opt-wire" />
-    <span>Wireframe</span>
+    <span>Wireframe / hologram</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-snap" checked />
+    <span>Smart shapes (snap freehand to line, circle, box)</span>
   </label>
 
   <div class="divider"></div>
@@ -127,11 +131,13 @@
 </aside>
 
 <div id="legend">
-  <div><span class="gest">pinch</span> draw</div>
-  <div><span class="gest">release</span> lift pen</div>
-  <div><span class="gest">open palm</span> hold to clear</div>
-  <div><span class="gest">fist</span> hold to undo</div>
-  <div><span class="gest">keys</span> C clear · Z undo · G generate · M voice</div>
+  <div><span class="gest">pinch</span> draw · release lifts the pen</div>
+  <div><span class="gest">peace</span> orbit · two hands spread = zoom</div>
+  <div><span class="gest">thumb+mid</span> next tool</div>
+  <div><span class="gest">thumb+ring</span> smart shapes on/off</div>
+  <div><span class="gest">thumb+pinky</span> cycle material</div>
+  <div><span class="gest">open palm</span> hold to clear · <span class="gest">fist</span> undo</div>
+  <div><span class="gest">keys</span> 1-8 tools · C clear · Z undo · Y redo · G generate · P photo</div>
 </div>
 
 <footer id="composer">
@@ -143,7 +149,20 @@
     </button>
   </div>
   <div class="tools">
+    <div id="toolset" role="group" aria-label="Drawing tools">
+      <button class="mini on" data-tool="free" title="Freehand (1)">Free</button>
+      <button class="mini" data-tool="line" title="Straight line (2)">Line</button>
+      <button class="mini" data-tool="rect" title="Rectangle (3)">Rect</button>
+      <button class="mini" data-tool="circle" title="Circle (4)">Circle</button>
+      <button class="mini" data-tool="triangle" title="Triangle (5)">Tri</button>
+      <button class="mini" data-tool="star" title="Star (6)">Star</button>
+      <button class="mini" data-tool="arc" title="Arc (7)">Arc</button>
+      <button class="mini" data-tool="helix" title="Helix (8)">Helix</button>
+    </div>
+  </div>
+  <div class="tools">
     <button class="mini" id="btn-undo">Undo</button>
+    <button class="mini" id="btn-redo">Redo</button>
     <button class="mini" id="btn-clear">Clear</button>
     <button class="mini ghost" id="btn-demo">Demo sketch</button>
     <span class="stroke-count" id="stroke-count">0 strokes</span>
@@ -160,6 +179,7 @@
   <div class="result-actions">
     <button class="mini" id="btn-regenerate">Re-roll</button>
     <button class="mini" id="btn-export">Export .glb</button>
+    <button class="mini" id="btn-shot">Snapshot</button>
     <button class="mini ghost" id="btn-back">Back to drawing</button>
   </div>
 </section>

@@ -31,7 +31,15 @@ const MAX_POINTS = 700;
 const S = {
   mode: "idle", // idle | hand | pointer
   hand: null,
+  hands: [],
+  read: null,
   handSeen: 0,
+  tool: "free",
+  snap: true,
+  redo: [],
+  zoomRef: 0,
+  zoomRadius: CAM_DIST,
+  orbitPrev: null,
   drawing: false,
   live: null,
   strokes: [],
@@ -65,12 +73,19 @@ const S = {
 
 /* ---------------------------------------------------------------- three */
 
-const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: true });
+const renderer = new THREE.WebGLRenderer({
+  canvas: glCanvas,
+  antialias: true,
+  alpha: true,
+  preserveDrawingBuffer: true, // snapshots read the canvas after the frame
+});
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setClearAlpha(0);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0x05070d, 0.014);
@@ -94,7 +109,26 @@ scene.add(new THREE.HemisphereLight(0x9fdcff, 0x080a12, 0.6));
 
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.5);
 keyLight.position.set(5, 8, 7);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(1024, 1024);
+keyLight.shadow.camera.near = 1;
+keyLight.shadow.camera.far = 40;
+keyLight.shadow.camera.left = -9;
+keyLight.shadow.camera.right = 9;
+keyLight.shadow.camera.top = 9;
+keyLight.shadow.camera.bottom = -9;
+keyLight.shadow.bias = -0.0012;
 scene.add(keyLight);
+
+// contact shadow under the model, so parts read as sitting in space
+const shadowCatcher = new THREE.Mesh(
+  new THREE.PlaneGeometry(60, 60),
+  new THREE.ShadowMaterial({ opacity: 0.42, color: 0x000000 })
+);
+shadowCatcher.rotation.x = -Math.PI / 2;
+shadowCatcher.receiveShadow = true;
+shadowCatcher.visible = false;
+scene.add(shadowCatcher);
 
 const rimA = new THREE.PointLight(0x7df9ff, 22, 26, 2);
 rimA.position.set(-6, 3, 5);
@@ -120,14 +154,18 @@ scene.add(sketchGroup, modelGroup);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const easeOutBack = (t) => 1 + 2.70158 * Math.pow(t - 1, 3) + 1.70158 * Math.pow(t - 1, 2);
 
-function viewSize() {
-  const h = VISIBLE_H;
-  return { w: h * (glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)), h };
-}
+const _ray = new THREE.Raycaster();
+const _plane = new THREE.Plane();
+const _hit = new THREE.Vector3();
 
+// Screen point -> world point on a plane that always faces the camera, so
+// drawing keeps working after the view has been orbited by hand.
 function normToWorld(nx, ny, z) {
-  const { w, h } = viewSize();
-  return new THREE.Vector3((nx - 0.5) * w, (0.5 - ny) * h, z);
+  const normal = camera.getWorldDirection(new THREE.Vector3());
+  const anchor = camera.position.clone().addScaledVector(normal, CAM_DIST + z);
+  _plane.setFromNormalAndCoplanarPoint(normal, anchor);
+  _ray.setFromCamera(new THREE.Vector2(nx * 2 - 1, -(ny * 2 - 1)), camera);
+  return _ray.ray.intersectPlane(_plane, _hit)?.clone() || new THREE.Vector3();
 }
 
 function videoRect() {
@@ -246,12 +284,226 @@ function stopListening() {
 function runVoiceCommand(text) {
   if (/\b(clear|erase|reset|start over|delete all)\b/.test(text)) clearStrokes();
   else if (/\bundo\b/.test(text)) undo();
-  else if (/\b(generate|build|make|create|render)\b/.test(text)) generate();
+  else if (/\bredo\b/.test(text)) redoStroke();
+  else if (/\b(line|circle|square|rectangle|box|triangle|star|helix|spiral|arc|freehand|pen)\b/.test(text)) {
+    const word = text.match(/\b(line|circle|square|rectangle|box|triangle|star|helix|spiral|arc|freehand|pen)\b/)[1];
+    const map = { square: "rect", box: "rect", rectangle: "rect", spiral: "helix", coil: "helix", pen: "free", freehand: "free" };
+    setTool(map[word] || word);
+  }
+  else if (/\b(zoom in|closer|nearer)\b/.test(text)) zoomCamera(camera.position.distanceTo(controls.target) * 0.75);
+  else if (/\b(zoom out|further|back off)\b/.test(text)) zoomCamera(camera.position.distanceTo(controls.target) * 1.35);
+  else if (/\b(snapshot|photo|screenshot|picture)\b/.test(text)) snapshot();
+  else if (/\b(generate|build|render)\b/.test(text)) generate();
   else if (/\b(back to drawing|draw again|edit)\b/.test(text)) backToDrawing();
   else if (/\b(stop|freeze)\b/.test(text)) setAutoRotate(false);
   else if (/\b(spin|rotate|turn)\b/.test(text)) setAutoRotate(true);
   else return;
   toast(`“${text.trim()}”`, "", 1600);
+}
+
+/* ---------------------------------------------------------------- tools */
+
+const TOOLS = [
+  { id: "free", label: "Free" },
+  { id: "line", label: "Line" },
+  { id: "rect", label: "Rect" },
+  { id: "circle", label: "Circle" },
+  { id: "triangle", label: "Tri" },
+  { id: "star", label: "Star" },
+  { id: "arc", label: "Arc" },
+  { id: "helix", label: "Helix" },
+];
+
+const FINISHES = ["auto", "metal", "chrome", "glass", "ceramic", "plastic", "matte", "stone", "hologram", "velvet"];
+
+function setTool(id, announce = true) {
+  if (!TOOLS.some((t) => t.id === id)) return;
+  S.tool = id;
+  for (const btn of document.querySelectorAll("#tools [data-tool]")) {
+    btn.classList.toggle("on", btn.dataset.tool === id);
+  }
+  if (announce) {
+    const label = TOOLS.find((t) => t.id === id).label;
+    toast(`Tool: ${label}`, "", 1500);
+    speech.say(`${label} tool`);
+  }
+}
+
+function cycleTool(dir = 1) {
+  const i = TOOLS.findIndex((t) => t.id === S.tool);
+  setTool(TOOLS[(i + dir + TOOLS.length) % TOOLS.length].id);
+}
+
+function toggleSnap() {
+  S.snap = !S.snap;
+  const box = $("opt-snap");
+  if (box) box.checked = S.snap;
+  toast(`Smart shapes ${S.snap ? "on" : "off"}`, "", 1800);
+  speech.say(`Smart shapes ${S.snap ? "on" : "off"}`);
+}
+
+function cycleFinish() {
+  const next = FINISHES[(FINISHES.indexOf(S.finish) + 1) % FINISHES.length];
+  const select = $("opt-finish");
+  select.value = next;
+  select.dispatchEvent(new Event("change"));
+}
+
+/* --- parametric shapes: drag from a to b, get a clean stroke --- */
+
+function shapePoints(tool, a, b) {
+  const pts = [];
+  const z = a.z;
+  const V = (x, y, zz = z) => new THREE.Vector3(x, y, zz);
+  const cx = (a.x + b.x) / 2;
+  const cy = (a.y + b.y) / 2;
+  const rx = Math.max(Math.abs(b.x - a.x) / 2, 0.02);
+  const ry = Math.max(Math.abs(b.y - a.y) / 2, 0.02);
+
+  if (tool === "line") return [a.clone(), b.clone()];
+
+  if (tool === "rect") {
+    const steps = 20;
+    for (let i = 0; i <= steps; i++) pts.push(V(a.x + ((b.x - a.x) * i) / steps, a.y));
+    for (let i = 1; i <= steps; i++) pts.push(V(b.x, a.y + ((b.y - a.y) * i) / steps));
+    for (let i = 1; i <= steps; i++) pts.push(V(b.x + ((a.x - b.x) * i) / steps, b.y));
+    for (let i = 1; i <= steps; i++) pts.push(V(a.x, b.y + ((a.y - b.y) * i) / steps));
+    return pts;
+  }
+
+  if (tool === "circle") {
+    for (let i = 0; i <= 96; i++) {
+      const t = (i / 96) * Math.PI * 2;
+      pts.push(V(cx + Math.cos(t) * rx, cy + Math.sin(t) * ry));
+    }
+    return pts;
+  }
+
+  if (tool === "triangle") {
+    const corners = [V(cx, Math.max(a.y, b.y)), V(b.x, Math.min(a.y, b.y)), V(a.x, Math.min(a.y, b.y))];
+    for (let i = 0; i < 3; i++) {
+      const p = corners[i];
+      const q = corners[(i + 1) % 3];
+      for (let s = 0; s < 18; s++) pts.push(p.clone().lerp(q, s / 18));
+    }
+    pts.push(corners[0].clone());
+    return pts;
+  }
+
+  if (tool === "star") {
+    for (let i = 0; i <= 10; i++) {
+      const t = (i / 10) * Math.PI * 2 - Math.PI / 2;
+      const k = i % 2 === 0 ? 1 : 0.42;
+      pts.push(V(cx + Math.cos(t) * rx * k, cy + Math.sin(t) * ry * k));
+    }
+    return pts;
+  }
+
+  if (tool === "arc") {
+    for (let i = 0; i <= 64; i++) {
+      const t = i / 64;
+      const ang = Math.PI - t * Math.PI;
+      pts.push(V(cx + Math.cos(ang) * rx, cy + Math.sin(ang) * ry));
+    }
+    return pts;
+  }
+
+  // helix: a real 3D coil from the drag start up to the drag end
+  const turns = 3;
+  for (let i = 0; i <= 140; i++) {
+    const t = i / 140;
+    const ang = t * Math.PI * 2 * turns;
+    const r = Math.max(rx, 0.12);
+    pts.push(V(cx + Math.cos(ang) * r, a.y + (b.y - a.y) * t, z + Math.sin(ang) * r));
+  }
+  return pts;
+}
+
+/* --- smart shapes: recognise what a freehand stroke meant --- */
+
+function distToSegment(p, a, b) {
+  const ab = b.clone().sub(a);
+  const len2 = ab.lengthSq() || 1e-6;
+  const t = clamp(p.clone().sub(a).dot(ab) / len2, 0, 1);
+  return p.distanceTo(a.clone().addScaledVector(ab, t));
+}
+
+function simplifyPath(points, eps) {
+  if (points.length < 3) return points.slice();
+  const keep = new Array(points.length).fill(false);
+  keep[0] = keep[points.length - 1] = true;
+  const stack = [[0, points.length - 1]];
+  while (stack.length) {
+    const [first, last] = stack.pop();
+    let far = -1;
+    let dist = eps;
+    for (let i = first + 1; i < last; i++) {
+      const d = distToSegment(points[i], points[first], points[last]);
+      if (d > dist) { dist = d; far = i; }
+    }
+    if (far !== -1) {
+      keep[far] = true;
+      stack.push([first, far], [far, last]);
+    }
+  }
+  return points.filter((_, i) => keep[i]);
+}
+
+function recognizeStroke(points) {
+  if (points.length < 6) return null;
+  const a = points[0];
+  const b = points[points.length - 1];
+  let perimeter = 0;
+  for (let i = 1; i < points.length; i++) perimeter += points[i].distanceTo(points[i - 1]);
+  if (perimeter < 0.8) return null;
+
+  const chord = a.distanceTo(b);
+  let dev = 0;
+  for (const p of points) dev = Math.max(dev, distToSegment(p, a, b));
+  if (chord > 0.4 && dev < chord * 0.055) {
+    return { label: "line", points: [a.clone(), b.clone()] };
+  }
+
+  if (a.distanceTo(b) > perimeter * 0.25) return null;
+
+  const cx = points.reduce((s, p) => s + p.x, 0) / points.length;
+  const cy = points.reduce((s, p) => s + p.y, 0) / points.length;
+  const radii = points.map((p) => Math.hypot(p.x - cx, p.y - cy));
+  const mean = radii.reduce((s, r) => s + r, 0) / radii.length;
+  const spread = Math.sqrt(radii.reduce((s, r) => s + (r - mean) ** 2, 0) / radii.length);
+
+  const rMax = Math.max(...radii);
+  const rMin = Math.min(...radii);
+  // a square also has a steady mean radius, so require a steady radius in every
+  // direction: its corners are ~1.41x the edge distance, a circle's are not
+  if (mean > 0.25 && spread / mean < 0.17 && rMax / Math.max(rMin, 1e-6) < 1.2) {
+    const xs = points.map((p) => p.x);
+    const ys = points.map((p) => p.y);
+    const rx = (Math.max(...xs) - Math.min(...xs)) / 2;
+    const ry = (Math.max(...ys) - Math.min(...ys)) / 2;
+    const centre = new THREE.Vector3(cx, cy, points[0].z);
+    return { label: "circle", points: shapePoints("circle", centre.clone().add(new THREE.Vector3(-rx, -ry, 0)), centre.clone().add(new THREE.Vector3(rx, ry, 0))) };
+  }
+
+  const corners = simplifyPath(points, perimeter * 0.035);
+  const ring = corners.slice(0, -1);
+  if (ring.length >= 4 && ring.length <= 6) {
+    const right = ring.every((p, i) => {
+      const prev = ring[(i - 1 + ring.length) % ring.length];
+      const next = ring[(i + 1) % ring.length];
+      const u = prev.clone().sub(p).normalize();
+      const v = next.clone().sub(p).normalize();
+      return Math.abs(u.dot(v)) < 0.5; // roughly 60°..120°
+    });
+    if (right) {
+      const xs = points.map((p) => p.x);
+      const ys = points.map((p) => p.y);
+      const lo = new THREE.Vector3(Math.min(...xs), Math.min(...ys), points[0].z);
+      const hi = new THREE.Vector3(Math.max(...xs), Math.max(...ys), points[0].z);
+      return { label: ring.length === 3 ? "triangle" : "rectangle", points: shapePoints(ring.length === 3 ? "triangle" : "rect", lo, hi) };
+    }
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------ strokes */
@@ -327,6 +579,7 @@ function disposeGroup(group) {
 function startStroke(point) {
   if (S.generated || S.strokes.length >= MAX_STROKES) return;
   S.drawing = true;
+  S.shapeAnchor = point.clone();
   S.live = [point.clone()];
   S.liveMesh = new THREE.Group();
   sketchGroup.add(S.liveMesh);
@@ -334,6 +587,11 @@ function startStroke(point) {
 
 function addStrokePoint(point) {
   if (!S.drawing || !S.live) return;
+  if (S.tool !== "free" && S.shapeAnchor) {
+    S.live = shapePoints(S.tool, S.shapeAnchor, point);
+    refreshLiveMesh();
+    return;
+  }
   const last = S.live[S.live.length - 1];
   if (last.distanceTo(point) < 0.018) return;
   S.live.push(point.clone());
@@ -362,14 +620,24 @@ function endStroke() {
     S.liveMesh = null;
   }
   if (S.live && S.live.length >= 2) {
-    const points = S.live;
+    let points = S.live;
+    if (S.tool === "free" && S.snap) {
+      const hit = recognizeStroke(points);
+      if (hit) {
+        points = hit.points;
+        toast(`Snapped to ${hit.label}`, "", 1400);
+      }
+    }
+    S.redo = [];
     S.strokes.push(points);
     sketchGroup.add(buildStrokeMesh(points, S.strokes.length - 1));
     S.graceUntil = performance.now() + 900;
     updateCount();
     navigator.vibrate?.(8);
+    saveSketch();
   }
   S.live = null;
+  S.shapeAnchor = null;
 }
 
 function undo() {
@@ -377,6 +645,7 @@ function undo() {
   if (S.drawing) endStroke();
   const last = S.strokes.pop();
   if (!last) return;
+  S.redo.push(last);
   S.graceUntil = performance.now() + 700;
   speech.say("Undone");
   const meshes = sketchGroup.children;
@@ -386,6 +655,21 @@ function undo() {
     sketchGroup.remove(mesh);
   }
   updateCount();
+  saveSketch();
+}
+
+function redoStroke() {
+  if (S.generated) return;
+  const next = S.redo.pop();
+  if (!next) {
+    toast("Nothing to redo", "warn", 1400);
+    return;
+  }
+  S.strokes.push(next);
+  sketchGroup.add(buildStrokeMesh(next, S.strokes.length - 1));
+  S.graceUntil = performance.now() + 700;
+  updateCount();
+  saveSketch();
 }
 
 function clearStrokes(announce = true) {
@@ -393,9 +677,46 @@ function clearStrokes(announce = true) {
   S.live = null;
   S.liveMesh = null;
   S.strokes = [];
+  S.redo = [];
   disposeGroup(sketchGroup);
   updateCount();
+  saveSketch();
   if (announce) speech.say("Cleared");
+}
+
+/* the last sketch survives a reload, so an accidental refresh costs nothing */
+function saveSketch() {
+  try {
+    const data = S.strokes.slice(-24).map((stroke) =>
+      stroke.filter((_, i) => i % 3 === 0 || i === stroke.length - 1)
+        .map((p) => [+p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2)])
+    );
+    localStorage.setItem("air3d.sketch", JSON.stringify(data));
+  } catch {
+    /* storage full or blocked — the sketch is still on screen */
+  }
+}
+
+function loadSketch() {
+  try {
+    const raw = JSON.parse(localStorage.getItem("air3d.sketch") || "[]");
+    if (!Array.isArray(raw) || !raw.length) return;
+    for (const stroke of raw.slice(0, MAX_STROKES)) {
+      if (!Array.isArray(stroke) || stroke.length < 2) continue;
+      const pts = stroke
+        .filter((p) => Array.isArray(p) && p.length >= 3)
+        .map((p) => new THREE.Vector3(+p[0] || 0, +p[1] || 0, +p[2] || 0));
+      if (pts.length < 2) continue;
+      S.strokes.push(pts);
+      sketchGroup.add(buildStrokeMesh(pts, S.strokes.length - 1));
+    }
+    if (S.strokes.length) {
+      updateCount();
+      toast(`Restored ${S.strokes.length} strokes from last time`, "", 3200);
+    }
+  } catch {
+    /* nothing saved, or the JSON is stale */
+  }
 }
 
 function updateCount() {
@@ -511,7 +832,7 @@ async function initHands(onProgress) {
       delegate: "GPU",
     },
     runningMode: "VIDEO",
-    numHands: 1,
+    numHands: 2,
     minHandDetectionConfidence: 0.55,
     minHandPresenceConfidence: 0.5,
     minTrackingConfidence: 0.5,
@@ -530,12 +851,13 @@ function trackHands() {
   lastVideoTime = video.currentTime;
   try {
     const res = handLandmarker.detectForVideo(video, performance.now());
-    const lm = res?.landmarks?.[0];
-    if (lm) {
-      S.hand = lm;
+    S.hands = (res?.landmarks || []).slice(0, 2);
+    if (S.hands.length) {
+      S.hand = S.hands[0];
       S.handSeen = performance.now();
     } else if (performance.now() - S.handSeen > 350) {
       S.hand = null;
+      S.hands = [];
       if (S.drawing) endStroke();
     }
   } catch (err) {
@@ -559,15 +881,66 @@ function landmarkToWorld(lm) {
 
 const HOLD_MS = 1100;
 
-function classifyHand(lm, pinch) {
-  const extended = (tip, pip) => dist2(lm[tip], lm[0]) > dist2(lm[pip], lm[0]) * 1.15;
-  const fingers = [extended(8, 6), extended(12, 10), extended(16, 14), extended(20, 18)]
-    .filter(Boolean).length;
-  // a closed fist puts the thumb next to the index, so test it before the pinch
-  if (fingers === 0) return "fist";
-  if (pinch < 0.55) return "pinch";
-  if (fingers >= 3) return "palm";
-  return "point";
+const FINGERS = [
+  { key: "thumb", tip: 4, pip: 3, color: "#ffe66d" },
+  { key: "index", tip: 8, pip: 6, color: "#7df9ff" },
+  { key: "middle", tip: 12, pip: 10, color: "#8affc1" },
+  { key: "ring", tip: 16, pip: 14, color: "#c9a7ff" },
+  { key: "pinky", tip: 20, pip: 18, color: "#ff4ecd" },
+];
+
+const GESTURE_LABEL = {
+  "pinch-index": "pinch · draw",
+  "pinch-middle": "pinch · tool",
+  "pinch-ring": "pinch · snap",
+  "pinch-pinky": "pinch · finish",
+  peace: "peace · orbit",
+  fist: "fist",
+  palm: "palm",
+  point: "point",
+  none: "",
+};
+
+// Reads all 21 landmarks into something the rest of the app can act on:
+// which fingers are extended, how far the thumb is from each fingertip, and
+// which fingertip the thumb is actually touching.
+function readHand(lm) {
+  const palm = Math.max(dist2(lm[0], lm[9]), 0.02);
+  const extended = FINGERS.map((f) =>
+    f.key === "thumb"
+      ? dist2(lm[4], lm[5]) / palm > 0.85
+      : dist2(lm[f.tip], lm[0]) > dist2(lm[f.pip], lm[0]) * 1.12
+  );
+
+  const pinch = {};
+  for (const f of FINGERS.slice(1)) pinch[f.key] = dist2(lm[f.tip], lm[4]) / palm;
+
+  let closest = "index";
+  for (const key of ["middle", "ring", "pinky"]) {
+    if (pinch[key] < pinch[closest]) closest = key;
+  }
+  const runnerUp = ["index", "middle", "ring", "pinky"]
+    .filter((key) => key !== closest)
+    .reduce((min, key) => Math.min(min, pinch[key]), 9);
+  const FINGER_AT = { index: 1, middle: 2, ring: 3, pinky: 4 };
+  // the thumb must clearly favour one finger, and the target finger has to reach
+  // out to meet it — a curled finger resting against the thumb is a peace sign,
+  // not a pinch
+  const pinching =
+    pinch[closest] < 0.5 &&
+    runnerUp > pinch[closest] * 1.3 &&
+    (closest === "index" || extended[FINGER_AT[closest]]);
+
+  const held = extended.filter(Boolean).length;
+  let gesture = "none";
+  // a closed fist rests the thumb against the index, so it must win over "pinch"
+  if (held === 0) gesture = "fist";
+  else if (pinching) gesture = `pinch-${closest}`;
+  else if (extended[1] && extended[2] && !extended[3] && !extended[4]) gesture = "peace";
+  else if (extended[1] && !extended[2] && !extended[3] && !extended[4]) gesture = "point";
+  else if (held >= 4) gesture = "palm";
+
+  return { lm, palm, extended, held, pinch, closest, gesture, pinching };
 }
 
 function tickHold(kind, onFire) {
@@ -608,38 +981,94 @@ function updateGestureChip() {
   const show = S.mode === "hand" && !!S.hand;
   chip.classList.toggle("show", show);
   chip.classList.toggle("act", !!S.holdKind);
-  const label = show ? S.gesture : "";
+  const label = show ? GESTURE_LABEL[S.gesture] || S.gesture : "";
   if (label !== chipLabel) {
     chipLabel = label;
     chip.textContent = label;
   }
 }
 
+/* --------------------------------------------------------- camera by hand */
+
+function cameraSpherical() {
+  return new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+}
+
+function orbitCamera(dx, dy) {
+  const sph = cameraSpherical();
+  sph.theta -= dx * 5.2;
+  sph.phi = clamp(sph.phi - dy * 4.2, 0.18, Math.PI - 0.18);
+  sph.radius = clamp(sph.radius, controls.minDistance, controls.maxDistance);
+  camera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(sph));
+  camera.lookAt(controls.target);
+}
+
+function zoomCamera(radius) {
+  const offset = camera.position.clone().sub(controls.target);
+  const len = offset.length() || 1;
+  const want = clamp(radius, controls.minDistance, controls.maxDistance);
+  camera.position.copy(controls.target).add(offset.multiplyScalar(want / len));
+  camera.lookAt(controls.target);
+}
+
 function processHand() {
-  if (!S.hand) {
+  const hands = S.hands || [];
+  if (!hands.length) {
     S.smoothed = false;
     S.gesture = "none";
     S.handModel = false;
+    S.read = null;
+    S.reads = [];
+    S.zoomRef = 0;
+    S.orbitPrev = null;
     tickHold("", () => {});
     updateGestureChip();
     return;
   }
 
-  const lm = S.hand;
-  const palm = Math.max(dist2(lm[0], lm[9]), 0.02);
-  const pinch = dist2(lm[8], lm[4]) / palm;
-  const gesture = classifyHand(lm, pinch);
-  S.gesture = gesture;
+  const reads = hands.map(readHand);
+  S.reads = reads;
+  const drawing = reads.findIndex((r) => r.gesture === "pinch-index");
+  const active = reads[drawing >= 0 ? drawing : 0];
+  S.hand = active.lm;
+  S.read = active;
+  S.gesture = active.gesture;
   updateGestureChip();
+
+  const lm = active.lm;
+  const palmNow = { x: lm[9].x, y: lm[9].y };
+
+  // two open hands: the spread between them is the zoom ring
+  const bothFree = hands.length === 2 && reads.every((r) => r.gesture !== "pinch-index");
+  if (bothFree) {
+    const spread = dist2(hands[0][0], hands[1][0]);
+    if (!S.zoomRef) {
+      S.zoomRef = spread;
+      S.zoomRadius = camera.position.distanceTo(controls.target);
+    }
+    if (S.zoomRef > 0.02) zoomCamera(S.zoomRadius * (S.zoomRef / Math.max(spread, 0.05)));
+  } else {
+    S.zoomRef = 0;
+  }
+
+  // peace: palm movement orbits the camera
+  if (active.gesture === "peace") {
+    if (S.orbitPrev) orbitCamera(palmNow.x - S.orbitPrev.x, palmNow.y - S.orbitPrev.y);
+    S.orbitPrev = palmNow;
+  } else {
+    S.orbitPrev = null;
+  }
 
   if (S.generated) {
     if (!S.handModel) {
       S.handModel = true;
       S.modelYawBase = modelGroup.rotation.y;
     }
-    S.modelYaw = (1 - lm[8].x - 0.5) * 2.6;
-    S.modelPitch = clamp((lm[8].y - 0.5) * 1.1, -0.55, 0.55);
-    tickHold(gesture === "fist" ? "back" : "", () => backToDrawing());
+    if (active.gesture !== "peace") {
+      S.modelYaw = (1 - lm[8].x - 0.5) * 2.6;
+      S.modelPitch = clamp((lm[8].y - 0.5) * 1.1, -0.55, 0.55);
+    }
+    tickHold(active.gesture === "fist" ? "back" : "", () => backToDrawing());
     return;
   }
 
@@ -653,20 +1082,28 @@ function processHand() {
   }
 
   const canHold = performance.now() > S.graceUntil;
+  const indexPinch = active.closest === "index" ? active.pinch.index : 9;
+  const penDown = active.held > 0 && indexPinch < (S.drawing ? 0.72 : 0.5);
 
-  if (!S.drawing && pinch < 0.52) {
+  if (penDown && !S.drawing) {
     tickHold("", () => {});
     startStroke(S.smooth.clone());
-  } else if (S.drawing && pinch > 0.74) {
+  } else if (!penDown && S.drawing) {
     tickHold("", () => {});
     endStroke();
-  } else if (S.drawing) {
+  } else if (penDown) {
     tickHold("", () => {});
     addStrokePoint(S.smooth);
-  } else if (canHold && gesture === "palm") {
+  } else if (canHold && active.gesture === "palm") {
     tickHold("clear", () => clearStrokes());
-  } else if (canHold && gesture === "fist") {
+  } else if (canHold && active.gesture === "fist") {
     tickHold("undo", () => undo());
+  } else if (canHold && active.gesture === "pinch-middle") {
+    tickHold("tool", () => cycleTool(1));
+  } else if (canHold && active.gesture === "pinch-ring") {
+    tickHold("snap", () => toggleSnap());
+  } else if (canHold && active.gesture === "pinch-pinky") {
+    tickHold("finish", () => cycleFinish());
   } else {
     tickHold("", () => {});
   }
@@ -685,61 +1122,85 @@ function drawHud() {
   hud.setTransform(dpr, 0, 0, dpr, 0, 0);
   hud.clearRect(0, 0, w, h);
 
-  if (S.mode === "hand" && S.hand && S.showSkeleton) {
+  if (S.mode === "hand" && S.showSkeleton && (S.reads || []).length) {
     const r = videoRect();
     const pt = (lm) => [r.x + (1 - lm.x) * r.w, r.y + lm.y * r.h];
 
-    hud.lineWidth = 2;
-    hud.strokeStyle = "rgba(125, 249, 255, 0.5)";
-    hud.lineCap = "round";
-    hud.beginPath();
-    for (const [a, b] of HAND_CONNECTIONS) {
-      const [x1, y1] = pt(S.hand[a]);
-      const [x2, y2] = pt(S.hand[b]);
-      hud.moveTo(x1, y1);
-      hud.lineTo(x2, y2);
-    }
-    hud.stroke();
+    S.reads.forEach((read, hi) => {
+      const hand = read.lm;
+      const secondary = hi > 0;
 
-    hud.fillStyle = "rgba(233, 238, 249, 0.55)";
-    for (let i = 0; i < S.hand.length; i++) {
-      if (i === 8 || i === 4) continue;
-      const [x, y] = pt(S.hand[i]);
+      hud.lineWidth = secondary ? 1.4 : 2;
+      hud.strokeStyle = secondary ? "rgba(125, 249, 255, 0.2)" : "rgba(125, 249, 255, 0.5)";
+      hud.lineCap = "round";
       hud.beginPath();
-      hud.arc(x, y, 2.2, 0, Math.PI * 2);
-      hud.fill();
-    }
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const [x1, y1] = pt(hand[a]);
+        const [x2, y2] = pt(hand[b]);
+        hud.moveTo(x1, y1);
+        hud.lineTo(x2, y2);
+      }
+      hud.stroke();
 
-    const [tx, ty] = pt(S.hand[8]);
-    const [qx, qy] = pt(S.hand[4]);
-    const pinch = dist2(S.hand[8], S.hand[4]) / Math.max(dist2(S.hand[0], S.hand[9]), 0.02);
-    const active = S.drawing;
+      hud.fillStyle = "rgba(233, 238, 249, 0.4)";
+      for (let i = 0; i < hand.length; i++) {
+        if (FINGERS.some((f) => f.tip === i)) continue;
+        const [x, y] = pt(hand[i]);
+        hud.beginPath();
+        hud.arc(x, y, 1.9, 0, Math.PI * 2);
+        hud.fill();
+      }
 
-    hud.strokeStyle = active ? "#a8ff8f" : "rgba(255, 78, 205, 0.75)";
+      // one dot per fingertip: bright and ringed when the finger is extended
+      FINGERS.forEach((finger, i) => {
+        const [x, y] = pt(hand[finger.tip]);
+        const on = read.extended[i];
+        if (on) {
+          hud.beginPath();
+          hud.arc(x, y, 7, 0, Math.PI * 2);
+          hud.strokeStyle = finger.color;
+          hud.globalAlpha = 0.35;
+          hud.lineWidth = 1.4;
+          hud.stroke();
+          hud.globalAlpha = 1;
+        }
+        hud.beginPath();
+        hud.arc(x, y, on ? 3.8 : 2.2, 0, Math.PI * 2);
+        hud.fillStyle = on ? finger.color : "rgba(233, 238, 249, 0.2)";
+        hud.fill();
+      });
+    });
+
+    const active = S.reads.find((read) => read.lm === S.hand) || S.reads[0];
+    const [tx, ty] = pt(active.lm[8]);
+    const [qx, qy] = pt(active.lm[4]);
+    const pinching = active.gesture === "pinch-index";
+
+    hud.strokeStyle = pinching ? "#a8ff8f" : "rgba(255, 78, 205, 0.55)";
     hud.lineWidth = 1.5;
     hud.beginPath();
     hud.moveTo(tx, ty);
     hud.lineTo(qx, qy);
     hud.stroke();
 
-    const radius = 10 + clamp(pinch, 0, 2) * 14;
+    const radius = 10 + clamp(active.pinch.index, 0, 2) * 14;
     hud.beginPath();
     hud.arc(tx, ty, radius, 0, Math.PI * 2);
-    hud.strokeStyle = active ? "rgba(168, 255, 143, 0.95)" : "rgba(255, 255, 255, 0.35)";
+    hud.strokeStyle = pinching ? "rgba(168, 255, 143, 0.95)" : "rgba(255, 255, 255, 0.3)";
     hud.lineWidth = 1.5;
     hud.stroke();
 
     const glow = hud.createRadialGradient(tx, ty, 0, tx, ty, 26);
-    glow.addColorStop(0, active ? "rgba(168, 255, 143, 0.55)" : "rgba(125, 249, 255, 0.35)");
+    glow.addColorStop(0, pinching ? "rgba(168, 255, 143, 0.5)" : "rgba(125, 249, 255, 0.3)");
     glow.addColorStop(1, "rgba(125, 249, 255, 0)");
     hud.fillStyle = glow;
     hud.beginPath();
     hud.arc(tx, ty, 26, 0, Math.PI * 2);
     hud.fill();
 
-    hud.fillStyle = active ? "#a8ff8f" : "#e9eef9";
+    hud.fillStyle = pinching ? "#a8ff8f" : "#e9eef9";
     hud.beginPath();
-    hud.arc(tx, ty, 4, 0, Math.PI * 2);
+    hud.arc(tx, ty, 3.6, 0, Math.PI * 2);
     hud.fill();
 
     if (S.holdKind) {
@@ -755,6 +1216,12 @@ function drawHud() {
       hud.textAlign = "center";
       hud.fillText(S.holdKind.toUpperCase(), tx, ty - 42);
     }
+
+    const tool = TOOLS.find((t) => t.id === S.tool);
+    hud.font = "600 10px 'JetBrains Mono', monospace";
+    hud.textAlign = "center";
+    hud.fillStyle = "rgba(233, 238, 249, 0.45)";
+    hud.fillText(`${(tool?.label || "Free").toUpperCase()}${S.snap ? " · SNAP" : ""}`, w / 2, 64);
   }
 
   if (S.mode === "hand" && !S.hand && !S.generated) {
@@ -762,7 +1229,7 @@ function drawHud() {
     hud.fillStyle = `rgba(139, 152, 174, ${pulse})`;
     hud.font = "11px 'JetBrains Mono', monospace";
     hud.textAlign = "center";
-    hud.fillText("raise your hand — pinch draws · palm clears · fist undoes", w / 2, h - 150);
+    hud.fillText("raise a hand — pinch draws · peace orbits · fist undoes · palm clears", w / 2, h - 150);
   }
 }
 
@@ -774,7 +1241,11 @@ stage.addEventListener("pointerdown", (ev) => {
   if (S.generated || S.mode !== "pointer") return;
   if (ev.target.closest("footer, aside, section, header, #status, #gate")) return;
   pointerDown = true;
-  stage.setPointerCapture?.(ev.pointerId);
+  try {
+    stage.setPointerCapture?.(ev.pointerId);
+  } catch {
+    /* synthetic or already-released pointer */
+  }
   const p = pointerToWorld(ev);
   startStroke(p);
   addStrokePoint(p);
@@ -858,7 +1329,7 @@ function makeModelMaterial(obj) {
     emissiveIntensity: obj.emissiveIntensity,
     transparent: preset.transparent ?? obj.opacity < 1,
     opacity: preset.opacity ?? obj.opacity,
-    envMapIntensity: preset.envMapIntensity ?? 0.65,
+    envMapIntensity: preset.envMapIntensity ?? 0.9,
     side: THREE.DoubleSide,
     wireframe: S.wireframe,
   };
@@ -903,12 +1374,28 @@ function buildModel(spec) {
     if (obj.shape === "stroke" && obj.points?.length > 1) {
       const pts = obj.points.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
       geometry = tubeFromPoints(pts, obj.radius ?? 0.05, 8);
+    } else if (obj.shape === "lathe" && obj.profile?.length > 1) {
+      const profile = obj.profile.map(([r, y]) => new THREE.Vector2(Math.max(0, r), y));
+      geometry = new THREE.LatheGeometry(profile, 72);
+    } else if (obj.shape === "extrude" && obj.profile?.length > 2) {
+      const outline = obj.profile.map(([x, y]) => new THREE.Vector2(x, y));
+      geometry = new THREE.ExtrudeGeometry(new THREE.Shape(outline), {
+        depth: obj.depth ?? 0.35,
+        bevelEnabled: true,
+        bevelSize: 0.012,
+        bevelThickness: 0.012,
+        bevelSegments: 2,
+        curveSegments: 20,
+      });
+      geometry.center();
     } else {
       geometry = (SHAPES[obj.shape] || SHAPES.box)();
     }
 
     const material = makeModelMaterial(obj);
     const mesh = new THREE.Mesh(geometry, material);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
     mesh.userData.obj = obj;
     mesh.position.fromArray(obj.pos);
     mesh.rotation.fromArray(obj.rot);
@@ -927,7 +1414,10 @@ function buildModel(spec) {
   }
 
   fitCamera(modelGroup);
-  grid.position.y = new THREE.Box3().setFromObject(modelGroup).min.y - 0.03;
+  const bounds = new THREE.Box3().setFromObject(modelGroup);
+  grid.position.y = bounds.min.y - 0.03;
+  shadowCatcher.position.set(bounds.getCenter(new THREE.Vector3()).x, bounds.min.y - 0.01, bounds.getCenter(new THREE.Vector3()).z);
+  shadowCatcher.visible = true;
   for (const pop of S.pops) pop.mesh.scale.setScalar(0.001);
   grid.visible = true;
   controls.enabled = true;
@@ -940,7 +1430,7 @@ function buildModel(spec) {
   $("result-source").textContent =
     spec.__source === "groq"
       ? `groq · ${spec.__model || "llama"} · ${spec.__ms || 0} ms`
-      : `local extruder · ${spec.__ms || 0} ms`;
+      : `local revolve · ${spec.__ms || 0} ms`;
   $("result-title").textContent = spec.title || "Untitled form";
   $("result-desc").textContent = spec.description || "";
   resultCard.hidden = false;
@@ -985,6 +1475,7 @@ function backToDrawing() {
   resultCard.hidden = true;
   grid.visible = false;
   grid.position.y = -3.9;
+  shadowCatcher.visible = false;
   controls.enabled = false;
   glCanvas.style.pointerEvents = "none";
   glCanvas.style.cursor = "default";
@@ -1263,6 +1754,35 @@ $("depth-input").addEventListener("input", (e) => {
 
 $("btn-generate").addEventListener("click", generate);
 $("btn-undo").addEventListener("click", undo);
+$("btn-redo").addEventListener("click", redoStroke);
+$("btn-shot").addEventListener("click", snapshot);
+
+for (const btn of document.querySelectorAll("#toolset [data-tool]")) {
+  btn.addEventListener("click", () => setTool(btn.dataset.tool));
+}
+
+$("opt-snap").addEventListener("change", (e) => {
+  S.snap = e.target.checked;
+  toast(`Smart shapes ${S.snap ? "on" : "off"}`, "", 1600);
+});
+
+function snapshot() {
+  renderer.render(scene, camera);
+  glCanvas.toBlob((blob) => {
+    if (!blob) {
+      toast("Snapshot failed", "warn");
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(S.spec?.title || "air3d").replace(/[^a-z0-9]+/gi, "-").toLowerCase() || "air3d"}.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast("Snapshot saved");
+    speech.say("Snapshot saved");
+  }, "image/png");
+}
 $("btn-clear").addEventListener("click", clearStrokes);
 $("btn-export").addEventListener("click", exportGlb);
 $("btn-back").addEventListener("click", backToDrawing);
@@ -1298,12 +1818,17 @@ $("btn-demo").addEventListener("click", () => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches("input, textarea")) return;
+  if (e.target.matches("input, textarea, select")) return;
   const k = e.key.toLowerCase();
-  if (k === "c") clearStrokes();
-  else if (k === "z") undo();
+  const toolIndex = "12345678".indexOf(k);
+  if (toolIndex >= 0) setTool(TOOLS[toolIndex].id, false);
+  else if (k === "c") clearStrokes();
+  else if (k === "z") (e.shiftKey ? redoStroke() : undo());
+  else if (k === "y") redoStroke();
   else if (k === "g") generate();
   else if (k === "m") setVoice(!S.voice);
+  else if (k === "p") snapshot();
+  else if (k === "t") cycleTool(1);
   else if (k === "escape") {
     $("panel").hidden = true;
     resultCard.hidden = true;
@@ -1402,6 +1927,10 @@ async function boot() {
     $("opt-finish").value = S.finish;
   }
   requestAnimationFrame(animate);
+  loadSketch();
+  if (new URLSearchParams(location.search).has("debug")) {
+    window.__air3d = { S, buildModel, setTool, shapePoints, generate, backToDrawing, snapshot };
+  }
   try {
     const res = await fetch("/api/status");
     const data = await res.json();
