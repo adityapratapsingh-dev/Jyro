@@ -327,6 +327,81 @@ body.generated #vignette {
 .mini:active { transform: scale(0.97); }
 .mini.ghost { background: transparent; color: var(--dim); }
 .mini.ghost:hover { color: var(--ink); }
+.mini[disabled] { opacity: 0.34; pointer-events: none; }
+
+/* ---------------------------------------------------------------- quickbar */
+
+#quickbar {
+  position: fixed;
+  right: 20px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  gap: 12px;
+  z-index: 26;
+  transition: opacity 0.2s ease;
+}
+body.panel-open #quickbar { opacity: 0; pointer-events: none; }
+#quickbar .qbtn {
+  position: relative;
+  width: 50px;
+  height: 50px;
+  display: grid;
+  place-items: center;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--glass);
+  backdrop-filter: blur(16px);
+  color: var(--ink);
+  transition: transform 0.18s ease, border-color 0.2s, background 0.2s, color 0.2s, box-shadow 0.2s;
+}
+#quickbar .qbtn svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#quickbar .qbtn:hover { border-color: rgba(125, 249, 255, 0.5); transform: translateX(-3px); }
+#quickbar .qbtn.danger:hover { border-color: rgba(255, 78, 205, 0.55); color: #ff9fe1; }
+#quickbar .qbtn[disabled] { opacity: 0.32; pointer-events: none; }
+#quickbar .qbtn::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border-radius: 22px;
+  background: conic-gradient(var(--lime) calc(var(--dwell, 0) * 1turn), transparent 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 0);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 0);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+#quickbar .qbtn.aim { border-color: rgba(168, 255, 143, 0.65); box-shadow: 0 0 26px rgba(168, 255, 143, 0.22); }
+#quickbar .qbtn.aim::after { opacity: 1; }
+#quickbar .qbtn::before {
+  content: attr(aria-label);
+  position: absolute;
+  right: calc(100% + 12px);
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(9, 12, 20, 0.94);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+#quickbar .qbtn:hover::before,
+#quickbar .qbtn.aim::before { opacity: 1; }
 
 /* ---------------------------------------------------------------- legend */
 
@@ -345,7 +420,7 @@ body.generated #vignette {
 }
 #legend .gest {
   display: inline-block;
-  min-width: 58px;
+  min-width: 74px;
   color: var(--cyan);
   opacity: 0.8;
 }
@@ -591,4 +666,75 @@ body.generated #legend { display: none; }
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--pink);
+}
+
+/* ---------------------------------------------------------------- polish */
+
+#result .result-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+.palette { display: flex; gap: 6px; }
+.palette i {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22), 0 0 10px rgba(0, 0, 0, 0.4);
+}
+.anim-tag {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #6d798d;
+}
+
+.toast {
+  position: relative;
+  padding-left: 17px;
+  overflow: hidden;
+}
+.toast::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--cyan);
+  opacity: 0.85;
+}
+.toast.warn::before { background: var(--amber); }
+.toast.err::before { background: var(--pink); }
+
+.composer-inner { transition: border-color 0.25s, box-shadow 0.25s; }
+.composer-inner:focus-within {
+  border-color: rgba(125, 249, 255, 0.42);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5), 0 0 34px rgba(125, 249, 255, 0.12);
+}
+
+.gate-glow { animation: glowPulse 7s ease-in-out infinite; }
+@keyframes glowPulse {
+  0%, 100% { opacity: 0.75; transform: translateX(-50%) scale(1); }
+  50% { opacity: 1; transform: translateX(-50%) scale(1.12); }
+}
+
+:focus-visible { outline: 2px solid rgba(125, 249, 255, 0.65); outline-offset: 2px; }
+
+@media (max-width: 720px) {
+  #quickbar { right: 10px; gap: 8px; }
+  #quickbar .qbtn { width: 44px; height: 44px; border-radius: 14px; }
+  #quickbar .qbtn svg { width: 18px; height: 18px; }
+  .anim-tag { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

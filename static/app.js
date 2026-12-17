@@ -69,6 +69,12 @@ const S = {
   modelPitch: 0,
   voice: true,
   listening: false,
+  dwell: null,
+  dwellLock: 0,
+  camTween: null,
+  zoomTarget: null,
+  dust: null,
+  serverModel: "",
 };
 
 /* ---------------------------------------------------------------- three */
@@ -110,14 +116,16 @@ scene.add(new THREE.HemisphereLight(0x9fdcff, 0x080a12, 0.6));
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.5);
 keyLight.position.set(5, 8, 7);
 keyLight.castShadow = true;
-keyLight.shadow.mapSize.set(1024, 1024);
+keyLight.shadow.mapSize.set(2048, 2048);
 keyLight.shadow.camera.near = 1;
 keyLight.shadow.camera.far = 40;
 keyLight.shadow.camera.left = -9;
 keyLight.shadow.camera.right = 9;
 keyLight.shadow.camera.top = 9;
 keyLight.shadow.camera.bottom = -9;
-keyLight.shadow.bias = -0.0012;
+keyLight.shadow.bias = -0.0006;
+keyLight.shadow.normalBias = 0.02;
+keyLight.shadow.radius = 3;
 scene.add(keyLight);
 
 // contact shadow under the model, so parts read as sitting in space
@@ -149,10 +157,61 @@ const sketchGroup = new THREE.Group();
 const modelGroup = new THREE.Group();
 scene.add(sketchGroup, modelGroup);
 
+// slow drifting motes: they give the empty space depth and parallax while the
+// view orbits, at the cost of one draw call
+function dustSprite() {
+  const size = 64;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  const glow = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  glow.addColorStop(0, "rgba(255,255,255,1)");
+  glow.addColorStop(0.35, "rgba(200,240,255,0.55)");
+  glow.addColorStop(1, "rgba(160,220,255,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, size, size);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+function makeDust(count = 420) {
+  const positions = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const radius = 6 + Math.random() * 16;
+    const angle = Math.random() * Math.PI * 2;
+    positions[i * 3] = Math.cos(angle) * radius;
+    positions[i * 3 + 1] = (Math.random() - 0.5) * 14;
+    positions[i * 3 + 2] = Math.sin(angle) * radius;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: 0x9fd8ff,
+    map: dustSprite(),
+    size: 0.14,
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 0.2,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    toneMapped: false,
+  });
+  const points = new THREE.Points(geometry, material);
+  points.frustumCulled = false;
+  return points;
+}
+
+S.dust = makeDust();
+scene.add(S.dust);
+
 /* --------------------------------------------------------------- helpers */
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const easeOutBack = (t) => 1 + 2.70158 * Math.pow(t - 1, 3) + 1.70158 * Math.pow(t - 1, 2);
+const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+// frame-rate independent approach: same feel at 30 and 120 fps
+const damp = (current, target, rate, dt) => current + (target - current) * (1 - Math.exp(-rate * dt));
 
 const _ray = new THREE.Raycaster();
 const _plane = new THREE.Plane();
@@ -512,7 +571,7 @@ function makeStrokeMaterial(color) {
   return new THREE.MeshStandardMaterial({
     color: color.clone().multiplyScalar(0.22),
     emissive: color,
-    emissiveIntensity: 0.62,
+    emissiveIntensity: 0.72,
     metalness: 0.15,
     roughness: 0.35,
     envMapIntensity: 0.2,
@@ -550,9 +609,9 @@ function buildStrokeMesh(points, index = 0) {
   const z = points.reduce((acc, p) => acc + p.z, 0) / points.length;
   const color = strokeColorFor(z / 2.5, index);
 
-  const core = new THREE.Mesh(tubeFromPoints(points, STROKE_RADIUS, 10), makeStrokeMaterial(color));
-  const glowA = haloLayer(points, color, STROKE_RADIUS * 2.4, 0.34);
-  const glowB = haloLayer(points, color, STROKE_RADIUS * 5.2, 0.1);
+  const core = new THREE.Mesh(tubeFromPoints(points, STROKE_RADIUS, 12), makeStrokeMaterial(color));
+  const glowA = haloLayer(points, color, STROKE_RADIUS * 2.0, 0.5);
+  const glowB = haloLayer(points, color, STROKE_RADIUS * 3.4, 0.12);
   group.add(core, glowA, glowB);
 
   const capGeometry = new THREE.SphereGeometry(STROKE_RADIUS, 12, 8);
@@ -647,6 +706,7 @@ function undo() {
   if (!last) return;
   S.redo.push(last);
   S.graceUntil = performance.now() + 700;
+  toast("Undone", "", 1200);
   speech.say("Undone");
   const meshes = sketchGroup.children;
   const mesh = meshes[meshes.length - 1];
@@ -668,11 +728,13 @@ function redoStroke() {
   S.strokes.push(next);
   sketchGroup.add(buildStrokeMesh(next, S.strokes.length - 1));
   S.graceUntil = performance.now() + 700;
+  toast("Redone", "", 1200);
   updateCount();
   saveSketch();
 }
 
 function clearStrokes(announce = true) {
+  if (announce && !S.strokes.length) return;
   S.drawing = false;
   S.live = null;
   S.liveMesh = null;
@@ -681,7 +743,10 @@ function clearStrokes(announce = true) {
   disposeGroup(sketchGroup);
   updateCount();
   saveSketch();
-  if (announce) speech.say("Cleared");
+  if (announce) {
+    toast("Sketch cleared", "", 1400);
+    speech.say("Cleared");
+  }
 }
 
 /* the last sketch survives a reload, so an accidental refresh costs nothing */
@@ -722,6 +787,7 @@ function loadSketch() {
 function updateCount() {
   const n = S.strokes.length;
   $("stroke-count").textContent = `${n} stroke${n === 1 ? "" : "s"}`;
+  refreshQuickbar();
 }
 
 /* --------------------------------------------------------- hand tracking */
@@ -895,9 +961,9 @@ const GESTURE_LABEL = {
   "pinch-ring": "pinch · snap",
   "pinch-pinky": "pinch · finish",
   peace: "peace · orbit",
-  fist: "fist",
-  palm: "palm",
-  point: "point",
+  palm: "palm · aim",
+  point: "point · aim",
+  fist: "",
   none: "",
 };
 
@@ -988,6 +1054,89 @@ function updateGestureChip() {
   }
 }
 
+/* ---------------------------------------------------------- quick actions */
+
+const DWELL_MS = 620;
+
+const QUICK_ACTIONS = {
+  undo: () => undo(),
+  redo: () => redoStroke(),
+  clear: () => clearStrokes(),
+  back: () => backToDrawing(),
+  shot: () => snapshot(),
+};
+
+function quickButtons() {
+  return Array.from(document.querySelectorAll("#quickbar [data-action]"));
+}
+
+function clearDwell() {
+  if (!S.dwell) return;
+  S.dwell.el?.classList.remove("aim");
+  S.dwell.el?.style.setProperty("--dwell", "0");
+  S.dwell = null;
+}
+
+function refreshQuickbar() {
+  const bar = $("quickbar");
+  if (!bar) return;
+  bar.hidden = S.mode === "idle";
+  for (const btn of quickButtons()) {
+    const action = btn.dataset.action;
+    if (action === "back" || action === "shot") btn.hidden = !S.generated;
+    else btn.hidden = S.generated;
+    if (action === "undo") btn.disabled = !S.strokes.length;
+    else if (action === "redo") btn.disabled = !S.redo.length;
+    else if (action === "clear") btn.disabled = !S.strokes.length;
+  }
+}
+
+// Undo and clear used to fire from open-palm and fist poses, which the tracker
+// read during ordinary drawing. Now the fingertip has to be aimed at a button
+// and held there: nothing destructive happens without a deliberate target.
+function updateQuickDwell(read) {
+  const aiming =
+    S.mode === "hand" && read && !S.drawing &&
+    (read.gesture === "point" || read.gesture === "palm");
+  if (!aiming || performance.now() < S.dwellLock) {
+    clearDwell();
+    return;
+  }
+
+  const r = videoRect();
+  const tip = read.lm[8];
+  const x = r.x + (1 - tip.x) * r.w;
+  const y = r.y + tip.y * r.h;
+
+  let hit = null;
+  for (const btn of quickButtons()) {
+    if (btn.hidden || btn.disabled) continue;
+    const box = btn.getBoundingClientRect();
+    if (x >= box.left - 12 && x <= box.right + 12 && y >= box.top - 12 && y <= box.bottom + 12) {
+      hit = btn;
+      break;
+    }
+  }
+  if (!hit) {
+    clearDwell();
+    return;
+  }
+
+  if (!S.dwell || S.dwell.id !== hit.dataset.action) {
+    clearDwell();
+    S.dwell = { id: hit.dataset.action, start: performance.now(), el: hit };
+    hit.classList.add("aim");
+  }
+  const t = clamp((performance.now() - S.dwell.start) / DWELL_MS, 0, 1);
+  hit.style.setProperty("--dwell", t.toFixed(3));
+  if (t >= 1) {
+    const fire = QUICK_ACTIONS[S.dwell.id];
+    clearDwell();
+    S.dwellLock = performance.now() + 1100; // one action per deliberate aim
+    fire?.();
+  }
+}
+
 /* --------------------------------------------------------- camera by hand */
 
 function cameraSpherical() {
@@ -1021,6 +1170,7 @@ function processHand() {
     S.reads = [];
     S.zoomRef = 0;
     S.orbitPrev = null;
+    clearDwell();
     tickHold("", () => {});
     updateGestureChip();
     return;
@@ -1046,7 +1196,15 @@ function processHand() {
       S.zoomRef = spread;
       S.zoomRadius = camera.position.distanceTo(controls.target);
     }
-    if (S.zoomRef > 0.02) zoomCamera(S.zoomRadius * (S.zoomRef / Math.max(spread, 0.05)));
+    if (S.zoomRef > 0.02) {
+      // aim for a target radius and let the frame loop ease into it, so a
+      // shaky second hand does not jolt the camera
+      S.zoomTarget = clamp(
+        S.zoomRadius * (S.zoomRef / Math.max(spread, 0.05)),
+        controls.minDistance,
+        controls.maxDistance
+      );
+    }
   } else {
     S.zoomRef = 0;
   }
@@ -1059,16 +1217,18 @@ function processHand() {
     S.orbitPrev = null;
   }
 
+  updateQuickDwell(active);
+
   if (S.generated) {
     if (!S.handModel) {
       S.handModel = true;
       S.modelYawBase = modelGroup.rotation.y;
     }
-    if (active.gesture !== "peace") {
+    if (active.gesture !== "peace" && !S.dwell) {
       S.modelYaw = (1 - lm[8].x - 0.5) * 2.6;
       S.modelPitch = clamp((lm[8].y - 0.5) * 1.1, -0.55, 0.55);
     }
-    tickHold(active.gesture === "fist" ? "back" : "", () => backToDrawing());
+    tickHold("", () => {});
     return;
   }
 
@@ -1094,10 +1254,6 @@ function processHand() {
   } else if (penDown) {
     tickHold("", () => {});
     addStrokePoint(S.smooth);
-  } else if (canHold && active.gesture === "palm") {
-    tickHold("clear", () => clearStrokes());
-  } else if (canHold && active.gesture === "fist") {
-    tickHold("undo", () => undo());
   } else if (canHold && active.gesture === "pinch-middle") {
     tickHold("tool", () => cycleTool(1));
   } else if (canHold && active.gesture === "pinch-ring") {
@@ -1229,7 +1385,7 @@ function drawHud() {
     hud.fillStyle = `rgba(139, 152, 174, ${pulse})`;
     hud.font = "11px 'JetBrains Mono', monospace";
     hud.textAlign = "center";
-    hud.fillText("raise a hand — pinch draws · peace orbits · fist undoes · palm clears", w / 2, h - 150);
+    hud.fillText("raise a hand — pinch draws · peace orbits · point at a side button to undo", w / 2, h - 150);
   }
 }
 
@@ -1403,6 +1559,7 @@ function buildModel(spec) {
     if (obj.shape === "stroke") target.set(1, 1, 1);
     mesh.userData.targetScale = target.clone();
     mesh.userData.baseY = mesh.position.y;
+    mesh.userData.baseRotY = mesh.rotation.y;
 
     modelGroup.add(mesh);
     S.pops.push({ mesh, at: now + index * 26 });
@@ -1413,30 +1570,43 @@ function buildModel(spec) {
     return;
   }
 
-  fitCamera(modelGroup);
+  const frame = frameModel(modelGroup);
+  flyCamera(frame.pos, frame.center, 950);
   const bounds = new THREE.Box3().setFromObject(modelGroup);
   grid.position.y = bounds.min.y - 0.03;
   shadowCatcher.position.set(bounds.getCenter(new THREE.Vector3()).x, bounds.min.y - 0.01, bounds.getCenter(new THREE.Vector3()).z);
   shadowCatcher.visible = true;
   for (const pop of S.pops) pop.mesh.scale.setScalar(0.001);
   grid.visible = true;
+  grid.material.opacity = 0;
   controls.enabled = true;
   S.generated = true;
   document.body.classList.add("generated");
   glCanvas.style.pointerEvents = "auto";
   glCanvas.style.cursor = "grab";
   sketchGroup.visible = false;
+  refreshQuickbar();
 
   $("result-source").textContent =
     spec.__source === "groq"
-      ? `groq · ${spec.__model || "llama"} · ${spec.__ms || 0} ms`
+      ? `groq · ${spec.__model || "auto"} · ${spec.__ms || 0} ms`
       : `local revolve · ${spec.__ms || 0} ms`;
   $("result-title").textContent = spec.title || "Untitled form";
   $("result-desc").textContent = spec.description || "";
+
+  const palette = $("result-palette");
+  palette.replaceChildren(...(spec.palette || []).map((color) => {
+    const dot = document.createElement("i");
+    dot.style.background = color;
+    return dot;
+  }));
+  const anim = spec.animation || {};
+  const parts = (spec.objects || []).length;
+  $("result-anim").textContent = `${anim.type || "spin"} · ${parts} part${parts === 1 ? "" : "s"}`;
   resultCard.hidden = false;
 }
 
-function fitCamera(object) {
+function frameModel(object) {
   // Frame the bulk of the model, ignoring stray parts parked far from it.
   const parts = object.children
     .map((child) => new THREE.Box3().setFromObject(child).getBoundingSphere(new THREE.Sphere()))
@@ -1457,15 +1627,28 @@ function fitCamera(object) {
   }
 
   const dist = (radius / Math.sin(THREE.MathUtils.degToRad(FOV / 2))) * 1.45;
-  controls.target.copy(center);
-  camera.position.set(center.x + dist * 0.3, center.y + dist * 0.18, center.z + dist * 0.94);
-  controls.update();
+  return {
+    center,
+    pos: new THREE.Vector3(center.x + dist * 0.3, center.y + dist * 0.18, center.z + dist * 0.94),
+  };
+}
+
+function flyCamera(pos, target, ms = 900) {
+  S.camTween = {
+    fromPos: camera.position.clone(),
+    toPos: pos.clone(),
+    fromTarget: controls.target.clone(),
+    toTarget: target.clone(),
+    start: performance.now(),
+    ms,
+  };
 }
 
 function backToDrawing() {
   if (S.generated) speech.say("Back to drawing");
   S.generated = false;
   S.handModel = false;
+  S.zoomTarget = null;
   S.graceUntil = performance.now() + 1200;
   modelGroup.rotation.set(0, 0, 0);
   document.body.classList.remove("generated");
@@ -1480,9 +1663,8 @@ function backToDrawing() {
   glCanvas.style.pointerEvents = "none";
   glCanvas.style.cursor = "default";
   sketchGroup.visible = true;
-  camera.position.set(0, 0.4, CAM_DIST);
-  controls.target.set(0, 0.2, 0);
-  controls.update();
+  flyCamera(new THREE.Vector3(0, 0.4, CAM_DIST), new THREE.Vector3(0, 0.2, 0), 800);
+  refreshQuickbar();
 }
 
 /* ------------------------------------------------------------ generation */
@@ -1611,13 +1793,16 @@ function animate(now) {
     const anim = S.spec.animation || { type: "spin", speed: 1 };
     const handDriving = S.mode === "hand" && S.handModel && !!S.hand;
     if (handDriving) {
-      const ease = Math.min(dt * 6, 1);
-      modelGroup.rotation.y += (S.modelYawBase + S.modelYaw - modelGroup.rotation.y) * ease;
-      modelGroup.rotation.x += (S.modelPitch - modelGroup.rotation.x) * ease;
+      modelGroup.rotation.y = damp(modelGroup.rotation.y, S.modelYawBase + S.modelYaw, 9, dt);
+      modelGroup.rotation.x = damp(modelGroup.rotation.x, S.modelPitch, 9, dt);
     }
     if (!handDriving && S.autoRotate && anim.type !== "none") {
       const speed = anim.speed ?? 1;
-      if (anim.type === "spin") modelGroup.rotation.y += dt * 0.45 * speed;
+      if (anim.type === "spin") {
+        modelGroup.rotation.y += dt * 0.45 * speed;
+        modelGroup.rotation.x = damp(modelGroup.rotation.x, Math.sin(now / 3600) * 0.035, 3, dt);
+        modelGroup.position.y = Math.sin(now / 2400) * 0.035;
+      }
       if (anim.type === "bob") modelGroup.position.y = Math.sin(now / 900) * 0.18 * speed;
       if (anim.type === "pulse") modelGroup.scale.setScalar(1 + Math.sin(now / 520) * 0.045 * speed);
       if (anim.type === "float") {
@@ -1629,14 +1814,44 @@ function animate(now) {
     }
   }
 
+  if (S.dust) {
+    S.dust.rotation.y += dt * 0.012;
+    S.dust.position.y = Math.sin(now / 11000) * 0.4;
+    const want = S.generated ? 0.5 : 0.2;
+    S.dust.material.opacity = damp(S.dust.material.opacity, want, 2, dt);
+  }
+  if (grid.visible) grid.material.opacity = damp(grid.material.opacity, 0.55, 4, dt);
+
   for (let i = S.pops.length - 1; i >= 0; i--) {
     const pop = S.pops[i];
-    const t = clamp((now - pop.at) / 520, 0, 1);
+    const t = clamp((now - pop.at) / 620, 0, 1);
     if (t <= 0) continue;
     const target = pop.mesh.userData.targetScale;
     const s = easeOutBack(t);
     pop.mesh.scale.set(target.x * s, target.y * s, target.z * s);
-    if (t >= 1) S.pops.splice(i, 1);
+    const settle = 1 - easeInOutCubic(t);
+    pop.mesh.position.y = pop.mesh.userData.baseY - settle * 0.4;
+    pop.mesh.rotation.y = pop.mesh.userData.baseRotY - settle * 0.5;
+    if (t >= 1) {
+      pop.mesh.position.y = pop.mesh.userData.baseY;
+      pop.mesh.rotation.y = pop.mesh.userData.baseRotY;
+      S.pops.splice(i, 1);
+    }
+  }
+
+  if (S.camTween) {
+    const t = clamp((now - S.camTween.start) / S.camTween.ms, 0, 1);
+    const e = easeInOutCubic(t);
+    camera.position.lerpVectors(S.camTween.fromPos, S.camTween.toPos, e);
+    controls.target.lerpVectors(S.camTween.fromTarget, S.camTween.toTarget, e);
+    if (t >= 1) S.camTween = null;
+  }
+  if (S.zoomTarget != null) {
+    const offset = camera.position.clone().sub(controls.target);
+    const current = offset.length() || 1;
+    const next = damp(current, S.zoomTarget, 9, dt);
+    camera.position.copy(controls.target).add(offset.multiplyScalar(next / current));
+    if (Math.abs(next - S.zoomTarget) < 0.01) S.zoomTarget = null;
   }
 
   controls.update();
@@ -1660,8 +1875,9 @@ window.addEventListener("resize", resize);
 
 function applyKeyState() {
   const has = !!S.key || S.serverKey;
+  const model = S.serverModel ? ` · ${S.serverModel.split("/").pop()}` : "";
   $("engine-note").textContent = has
-    ? `Engine: Groq · ${S.serverKey && !S.key ? "server key" : "your key"}`
+    ? `Engine: Groq · ${S.serverKey && !S.key ? "server key" : "your key"}${model}`
     : "Engine: local (no Groq key)";
   $("key-input").value = S.key ? "•".repeat(Math.min(S.key.length, 28)) : "";
   $("key-note").textContent = S.serverKey && !S.key
@@ -1672,9 +1888,13 @@ function applyKeyState() {
 $("btn-settings").addEventListener("click", () => {
   const panel = $("panel");
   panel.hidden = !panel.hidden;
+  document.body.classList.toggle("panel-open", !panel.hidden);
 });
 
-$("btn-close-panel").addEventListener("click", () => ($("panel").hidden = true));
+$("btn-close-panel").addEventListener("click", () => {
+  $("panel").hidden = true;
+  document.body.classList.remove("panel-open");
+});
 
 $("key-input").addEventListener("focus", (e) => {
   if (e.target.value.startsWith("•")) e.target.value = "";
@@ -1783,7 +2003,12 @@ function snapshot() {
     speech.say("Snapshot saved");
   }, "image/png");
 }
-$("btn-clear").addEventListener("click", clearStrokes);
+$("btn-clear").addEventListener("click", () => clearStrokes());
+
+for (const btn of quickButtons()) {
+  btn.addEventListener("click", () => QUICK_ACTIONS[btn.dataset.action]?.());
+}
+
 $("btn-export").addEventListener("click", exportGlb);
 $("btn-back").addEventListener("click", backToDrawing);
 $("btn-close-result").addEventListener("click", () => (resultCard.hidden = true));
@@ -1831,6 +2056,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "t") cycleTool(1);
   else if (k === "escape") {
     $("panel").hidden = true;
+    document.body.classList.remove("panel-open");
     resultCard.hidden = true;
   }
 });
@@ -1841,6 +2067,7 @@ async function start(mode) {
   gate.classList.add("hidden");
   S.mode = mode;
   document.body.classList.toggle("mouse-mode", mode === "pointer");
+  refreshQuickbar();
   $("chip-cam").classList.toggle("on", mode === "hand");
   updateCount();
 
@@ -1882,8 +2109,8 @@ async function start(mode) {
     stage = "starting tracker";
     loaderText.textContent = "starting tracker…";
     showLoader(false);
-    toast("Hand tracking ready — pinch to draw, open palm to clear, fist to undo", "", 4200);
-    speech.say("Hand tracking ready. Pinch to draw. Open palm to clear. Make a fist to undo.");
+    toast("Hand tracking ready — pinch to draw, point at the side buttons to undo or clear", "", 4200);
+    speech.say("Hand tracking ready. Pinch to draw. Point at the side buttons to undo or clear.");
   } catch (err) {
     console.warn(err);
     if (S.cancelled) return;
@@ -1935,6 +2162,7 @@ async function boot() {
     const res = await fetch("/api/status");
     const data = await res.json();
     S.serverKey = !!data.server_key;
+    S.serverModel = data.model || "";
     applyKeyState();
   } catch (err) {
     /* offline status is not fatal */
