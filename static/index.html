@@ -44,6 +44,7 @@
 <div id="status">
   <span class="chip" id="chip-cam"><i></i>camera</span>
   <span class="chip" id="chip-hand"><i></i>hand</span>
+  <span class="chip" id="chip-gest">palm</span>
   <span class="chip" id="chip-fps"><b>0</b> fps</span>
   <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.1 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09A1.7 1.7 0 0 0 20.96 10H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
@@ -88,6 +89,33 @@
     <span>Wireframe</span>
   </label>
 
+  <div class="divider"></div>
+
+  <label class="switch">
+    <input type="checkbox" id="opt-voice" checked />
+    <span>Voice feedback</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-listen" />
+    <span>Voice commands</span>
+  </label>
+  <label class="field">
+    <span>Material finish</span>
+    <select id="opt-finish">
+      <option value="auto">Auto (from the model)</option>
+      <option value="metal">Metal</option>
+      <option value="chrome">Chrome</option>
+      <option value="glass">Glass</option>
+      <option value="ceramic">Ceramic</option>
+      <option value="plastic">Plastic</option>
+      <option value="matte">Matte</option>
+      <option value="stone">Stone</option>
+      <option value="hologram">Hologram</option>
+      <option value="velvet">Velvet</option>
+    </select>
+    <small>Overrides the material on every generated part.</small>
+  </label>
+
   <label class="field range">
     <span>Mouse depth <b id="depth-val">0.0</b></span>
     <input id="depth-input" type="range" min="-1" max="1" step="0.05" value="0" />
@@ -101,7 +129,9 @@
 <div id="legend">
   <div><span class="gest">pinch</span> draw</div>
   <div><span class="gest">release</span> lift pen</div>
-  <div><span class="gest">keys</span> C clear · Z undo · G generate</div>
+  <div><span class="gest">open palm</span> hold to clear</div>
+  <div><span class="gest">fist</span> hold to undo</div>
+  <div><span class="gest">keys</span> C clear · Z undo · G generate · M voice</div>
 </div>
 
 <footer id="composer">
@@ -144,7 +174,8 @@
     <p class="gate-copy">
       Your webcam watches your fingertip. Pinch to start a stroke, move your hand
       through the air, release to lift the pen. Press generate and Groq rebuilds
-      what you drew as a real 3D object you can orbit and export.
+      what you drew as a real 3D object you can orbit and export. Hold an open
+      palm to clear, make a fist to undo — it talks back too.
     </p>
     <div class="gate-actions">
       <button id="btn-start-cam" class="primary">

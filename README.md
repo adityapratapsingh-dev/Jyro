@@ -4,7 +4,8 @@ Point a webcam at your hand, pinch your thumb and index finger together, and dra
 mid-air. The strokes are tracked in three dimensions, rendered as glowing tubes, and
 sent to **Groq** (`llama-3.3-70b-versatile`), which turns the sketch into a JSON scene
 description. The browser rebuilds that scene with three.js: an orbitable, animated 3D
-model you can export as `.glb`.
+model with metal, glass, ceramic, hologram and neon materials, which you can export as
+`.glb`. It talks back, and you can drive the whole thing with your hand.
 
 ```
 webcam ──▶ MediaPipe HandLandmarker ──▶ 3D stroke polylines ──▶ Groq LLM ──▶ JSON scene ──▶ three.js
@@ -37,8 +38,11 @@ is forwarded per request) to get real AI interpretation.
 
 ## Using it
 
-1. **Enable camera** — MediaPipe downloads once (~8 MB model) and tracks 21 hand
-   landmarks at webcam frame rate.
+1. **Enable camera** — asks for the widest 1080p stream the camera offers, turns
+   continuous autofocus/exposure on, and zooms all the way out. The whole sensor frame
+   is mapped onto the screen (`object-fit: contain`), so the usable drawing area is the
+   full camera view rather than a cropped centre. MediaPipe downloads once (~8 MB
+   model) and tracks 21 hand landmarks at webcam frame rate.
 2. **Pinch to draw** — thumb tip to index tip starts a stroke; release to lift the pen.
    Moving your hand toward/away from the camera moves the stroke in depth, so the
    drawing is a real 3D curve, not a flat 2D sketch.
@@ -47,7 +51,27 @@ is forwarded per request) to get real AI interpretation.
    objects pop in one by one, and the model auto-rotates.
 4. Orbit with the mouse, toggle wireframe, **Export .glb**, or go back to drawing.
 
-Keyboard: `C` clear · `Z` undo · `G` generate · `Esc` close panels.
+### Hand gestures
+
+| gesture                | action                                            |
+| ---------------------- | ------------------------------------------------- |
+| pinch thumb + index    | draw / lift the pen                               |
+| **open palm**, hold    | clear the sketch (progress ring on the HUD)       |
+| **fist**, hold         | undo the last stroke                              |
+| move your hand (model) | orbit the finished model; fist-hold goes back     |
+
+Holds need a steady hand for 1.1 s and are ignored for a moment after a stroke, so
+opening your fingers does not wipe the drawing by accident. The current gesture is
+shown in the top bar.
+
+### Voice
+
+- **Voice feedback** (on by default, `M` toggles) speaks the generated title and
+  description, plus confirmations for clear, undo and finish changes.
+- **Voice commands** listens for "generate", "clear", "undo", "back to drawing",
+  "spin" and "stop" (Chrome/Edge; needs microphone permission).
+
+Keyboard: `C` clear · `Z` undo · `G` generate · `M` voice · `Esc` close panels.
 
 No camera? **Draw with mouse** works everywhere (the depth slider supplies the z axis),
 and **Demo sketch** loads a sample drawing instantly.
@@ -73,6 +97,12 @@ per stroke. Groq answers in JSON mode with:
 }
 ```
 
+Objects may also name a `material` — `metal`, `chrome`, `glass`, `ceramic`, `plastic`,
+`matte`, `neon`, `stone`, `hologram` or `velvet` — which the client maps to a
+`MeshPhysicalMaterial` preset (clearcoat, iridescence, sheen, opacity). The **Material
+finish** control in the gear menu overrides that choice for every part and re-materialises
+the model instantly.
+
 Every field is re-validated server-side (`normalize_spec`): shapes are whitelisted,
 coordinates clamped, colours parsed, degenerate slivers dropped, object count capped.
 A bad or missing key, a rate limit, or malformed JSON falls back to the local extruder
@@ -94,6 +124,12 @@ Header `X-Groq-Key: gsk_…` overrides the server key for that request.
 ```
 
 `GET /api/status` → `{ "server_key": bool, "model": "…" }`
+
+## Query parameters
+
+`?finish=glass` opens the app with a material finish already applied (`metal`,
+`chrome`, `glass`, `ceramic`, `plastic`, `matte`, `stone`, `hologram`, `velvet`).
+Handy for sharing a look.
 
 ## Layout
 

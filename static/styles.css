@@ -44,7 +44,7 @@ button { cursor: pointer; }
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   transform: scaleX(-1);
   opacity: 0.42;
   filter: saturate(0.55) contrast(1.12) brightness(0.85);
@@ -156,6 +156,9 @@ body.generated #vignette {
 .chip.on i { background: var(--cyan); box-shadow: 0 0 10px var(--cyan), 0 0 0 3px rgba(125, 249, 255, 0.16); }
 .chip.live i { background: var(--lime); box-shadow: 0 0 10px var(--lime), 0 0 0 3px rgba(168, 255, 143, 0.16); }
 .chip b { font-weight: 600; color: var(--ink); }
+#chip-gest { display: none; letter-spacing: 0.1em; text-transform: uppercase; }
+#chip-gest.show { display: inline-flex; }
+#chip-gest.act { color: #a8ff8f; border-color: rgba(168, 255, 143, 0.4); }
 
 .icon-btn {
   width: 34px;
@@ -220,6 +223,7 @@ body.generated #vignette {
   color: var(--dim);
   margin-bottom: 7px;
 }
+.field select,
 .field input[type="password"],
 .field input[type="text"] {
   width: 100%;
@@ -233,7 +237,18 @@ body.generated #vignette {
   outline: none;
   transition: border-color 0.2s, background 0.2s;
 }
-.field input:focus { border-color: rgba(125, 249, 255, 0.55); background: rgba(125, 249, 255, 0.06); }
+.field select {
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, #8b98ae 50%),
+    linear-gradient(135deg, #8b98ae 50%, transparent 50%);
+  background-position: calc(100% - 17px) 17px, calc(100% - 12px) 17px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  color: var(--ink);
+  cursor: pointer;
+}
+.field select option { background: #0d131d; color: var(--ink); }
+.field input:focus, .field select:focus { border-color: rgba(125, 249, 255, 0.55); background-color: rgba(125, 249, 255, 0.06); }
 .field small, .note {
   display: block;
   margin-top: 7px;
