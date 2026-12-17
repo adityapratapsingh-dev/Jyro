@@ -64,8 +64,15 @@ is forwarded per request) to get real AI interpretation.
 1. **Enable camera** — asks for the widest 1080p stream the camera offers, turns
    continuous autofocus/exposure on, and zooms all the way out. The whole sensor frame
    is mapped onto the screen (`object-fit: contain`), so the usable drawing area is the
-   full camera view rather than a cropped centre. MediaPipe downloads once (~8 MB
-   model) and tracks 21 hand landmarks at webcam frame rate.
+   full camera view rather than a cropped centre. MediaPipe downloads once (~9 MB
+   wasm runtime + ~8 MB model, cached afterwards) and tracks 21 hand landmarks at
+   webcam frame rate.
+
+   That first download is the slow part, so the loader reports real progress
+   (`downloading hand model… 43%`), counts the seconds spent on the camera, gives up
+   after 120 s instead of spinning forever, and offers **Use the mouse instead** so
+   you are never stuck behind it. If the model or camera can't start, the app drops
+   into mouse mode and says why.
 2. **Pinch to draw** — thumb tip to index tip starts a stroke; release to lift the pen.
    Moving your hand toward/away from the camera moves the stroke in depth, so the
    drawing is a real 3D curve, not a flat 2D sketch.

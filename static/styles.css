@@ -540,6 +540,10 @@ body.generated #legend { display: none; }
   animation: spin 1.1s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+#loader button {
+  pointer-events: auto;
+  margin-top: 6px;
+}
 #loader p {
   margin: 0;
   font-family: var(--mono);
@@ -560,4 +564,11 @@ body.generated #legend { display: none; }
   .composer-inner input { font-size: 13px; }
   #btn-generate span { display: none; }
   #btn-generate { padding: 0 16px; }
+}
+
+.gate-err {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--pink);
 }

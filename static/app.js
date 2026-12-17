@@ -14,6 +14,7 @@ const hud = hudCanvas.getContext("2d");
 const promptInput = $("prompt");
 const loader = $("loader");
 const loaderText = $("loader-text");
+const loaderCancel = $("btn-loader-cancel");
 const resultCard = $("result");
 const gate = $("gate");
 
@@ -465,17 +466,48 @@ async function tuneTrack() {
   if (settings.width) S.camRes = `${settings.width}x${settings.height}`;
 }
 
-async function initHands() {
+const HAND_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// ~8 MB model: fetch it here so the loader can show progress, and so MediaPipe
+// finds it in the HTTP cache instead of downloading it behind a silent spinner.
+async function preloadModel(url, onProgress) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok || !res.body) return;
+    const total = Number(res.headers.get("Content-Length")) || 0;
+    const reader = res.body.getReader();
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      got += value.length;
+      if (total) onProgress(got, total);
+    }
+  } catch {
+    /* no progress pass is fine — MediaPipe will fetch it itself */
+  }
+}
+
+async function initHands(onProgress) {
   const vision = await import(
     "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs"
   );
+  if (onProgress) await preloadModel(HAND_MODEL_URL, onProgress);
   const fileset = await vision.FilesetResolver.forVisionTasks(
     "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
   );
   const options = {
     baseOptions: {
-      modelAssetPath:
-        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      modelAssetPath: HAND_MODEL_URL,
       delegate: "GPU",
     },
     runningMode: "VIDEO",
@@ -1002,6 +1034,7 @@ async function generate() {
   try {
     const res = await fetch("/api/generate", {
       method: "POST",
+      signal: AbortSignal.timeout(75000),
       headers: {
         "Content-Type": "application/json",
         ...(S.key ? { "X-Groq-Key": S.key } : {}),
@@ -1029,7 +1062,8 @@ async function generate() {
       toast("Local mode — add a Groq key in settings for AI interpretation", "", 4200);
     }
   } catch (err) {
-    toast(`Generation failed: ${err.message}`, "err", 5200);
+    const msg = err.name === "TimeoutError" ? "the server did not answer in 75s" : err.message;
+    toast(`Generation failed: ${msg}`, "err", 5200);
     speech.say("Generation failed.");
   } finally {
     S.busy = false;
@@ -1290,18 +1324,44 @@ async function start(mode) {
     return;
   }
 
+  S.cancelled = false;
   showLoader(true);
-  loaderText.textContent = "loading hand model…";
+  clearInterval(loaderTimer); // the start flow writes its own progress text
+  loaderText.textContent = "starting camera…";
+  loaderCancel.hidden = false;
+
+  const began = performance.now();
+  let stage = "starting camera";
+  const ticker = setInterval(() => {
+    if (stage === "download") return;
+    const s = Math.round((performance.now() - began) / 1000);
+    loaderText.textContent = `${stage}… ${s}s`;
+  }, 500);
+
   try {
-    await initCamera();
+    await withTimeout(initCamera(), 60000, "camera");
+    if (S.cancelled) return;
     if (S.camRes) $("chip-cam").lastChild.textContent = S.camRes.replace("x", "×");
-    await initHands();
+
+    stage = "download";
+    loaderText.textContent = "downloading hand model…";
+    await withTimeout(
+      initHands((got, total) => {
+        loaderText.textContent = `downloading hand model… ${Math.round((got / total) * 100)}%`;
+      }),
+      120000,
+      "hand model"
+    );
+    if (S.cancelled) return;
+
+    stage = "starting tracker";
+    loaderText.textContent = "starting tracker…";
     showLoader(false);
     toast("Hand tracking ready — pinch to draw, open palm to clear, fist to undo", "", 4200);
     speech.say("Hand tracking ready. Pinch to draw. Open palm to clear. Make a fist to undo.");
   } catch (err) {
-    showLoader(false);
     console.warn(err);
+    if (S.cancelled) return;
     camStream?.getTracks().forEach((t) => t.stop());
     S.mode = "pointer";
     document.body.classList.add("mouse-mode");
@@ -1311,13 +1371,29 @@ async function start(mode) {
       "warn",
       6000
     );
+  } finally {
+    clearInterval(ticker);
+    loaderCancel.hidden = true;
+    if (!S.cancelled) showLoader(false);
   }
 }
+
+loaderCancel.addEventListener("click", () => {
+  S.cancelled = true;
+  camStream?.getTracks().forEach((t) => t.stop());
+  S.mode = "pointer";
+  document.body.classList.add("mouse-mode");
+  $("chip-cam").classList.remove("on");
+  showLoader(false);
+  toast("Skipped the camera — drag on the canvas to draw", "", 4200);
+});
 
 $("btn-start-cam").addEventListener("click", () => start("hand"));
 $("btn-start-mouse").addEventListener("click", () => start("pointer"));
 
 async function boot() {
+  window.__air3dReady = true;
+  clearTimeout(window.__air3dWatchdog);
   resize();
   applyKeyState();
   const q = new URLSearchParams(location.search);
