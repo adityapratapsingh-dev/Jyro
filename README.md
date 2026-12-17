@@ -14,9 +14,32 @@ webcam ──▶ MediaPipe HandLandmarker ──▶ 3D stroke polylines ──�
 ## Run it
 
 ```bash
-python3 server.py            # no dependencies, stdlib only
+python3 serve.py             # no dependencies, stdlib only
 # open http://localhost:12000
 ```
+
+## Deploy on Vercel
+
+The repository ships everything Vercel needs — import it in the dashboard, pick any
+framework preset (none is required) and deploy. No build step, no dependencies.
+
+```
+vercel.json        rewrites / -> static/index.html, /app.js and /styles.css
+api/generate.py    POST /api/generate  (Python serverless function)
+api/status.py      GET  /api/status
+lib/air3d.py       scene schema, local extruder, Groq call (shared)
+serve.py           the same routes for local development
+```
+
+`/` is rewritten to `static/index.html` while the URL stays `/`, and the two assets
+are mapped onto `/static/…`, which is why the page loads from the root domain
+instead of a 404.
+
+To use Groq in production, add `GROQ_API_KEY` under **Settings → Environment
+Variables** (optionally `GROQ_MODEL`, `GROQ_BASE_URL`) and redeploy. Without a key
+the function still answers: it returns the local extruder scene, so the site works
+out of the box. Visitors can also paste their own key in the gear menu, which is
+sent per request as `X-Groq-Key` and never stored server-side.
 
 Optional environment variables:
 
@@ -28,7 +51,7 @@ Optional environment variables:
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1`          | override for a mock/proxy        |
 
 ```bash
-GROQ_API_KEY=gsk_... python3 server.py
+GROQ_API_KEY=gsk_... python3 serve.py
 ```
 
 Without a key the app still runs: it falls back to a deterministic **local extruder**
@@ -134,7 +157,11 @@ Handy for sharing a look.
 ## Layout
 
 ```
-server.py          static server + Groq proxy + scene-spec sanitiser + local fallback
+serve.py           dev server: static files + the two /api routes
+lib/air3d.py       scene-spec sanitiser, local fallback, Groq client
+api/generate.py    serverless POST /api/generate
+api/status.py      serverless GET /api/status
+vercel.json        rewrites + function config
 static/index.html  shell, import map for three.js
 static/styles.css  HUD, glass panels, gate, toasts
 static/app.js      three.js scene, stroke rendering, MediaPipe tracking, model assembly

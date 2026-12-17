@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/", "destination": "/static/index.html" },
+    { "source": "/app.js", "destination": "/static/app.js" },
+    { "source": "/styles.css", "destination": "/static/styles.css" }
+  ],
+  "functions": {
+    "api/**/*.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{static/**,**/__pycache__/**,**/*.pyc}"
+    }
+  }
+}

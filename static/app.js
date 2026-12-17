@@ -1012,9 +1012,10 @@ async function generate() {
         aspect: +(glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)).toFixed(3),
       }),
     });
+    if (res.status === 404) throw new Error("generation API not deployed (404)");
     if (!res.ok) throw new Error(`server ${res.status}`);
-    const data = await res.json();
-    if (!data.spec) throw new Error(data.error || "no spec");
+    const data = await res.json().catch(() => ({}));
+    if (!data.spec) throw new Error(data.error || "no scene in the response");
 
     const spec = data.spec;
     spec.__source = data.source;
