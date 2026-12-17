@@ -185,14 +185,27 @@
       <button id="btn-start-mouse" class="mini ghost">Draw with mouse</button>
     </div>
     <p class="gate-foot">Video never leaves your device — only stroke coordinates are sent to Groq.</p>
+    <p id="gate-err" class="gate-err" hidden></p>
   </div>
 </div>
 
 <div id="loader" hidden>
   <div class="orb"></div>
   <p id="loader-text">thinking in 3D…</p>
+  <button id="btn-loader-cancel" class="mini ghost" hidden>Use the mouse instead</button>
 </div>
 
+<script>
+  // If the module never runs (CDN blocked, offline), say so instead of spinning.
+  window.__air3dWatchdog = setTimeout(function () {
+    if (window.__air3dReady) return;
+    var err = document.getElementById("gate-err");
+    if (!err) return;
+    err.hidden = false;
+    err.textContent =
+      "The 3D engine didn't load. An ad-blocker or firewall is probably blocking cdn.jsdelivr.net — allow it and reload.";
+  }, 9000);
+</script>
 <script type="module" src="/app.js"></script>
 </body>
 </html>
