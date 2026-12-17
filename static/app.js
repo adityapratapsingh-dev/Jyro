@@ -48,6 +48,18 @@ const S = {
   showSkeleton: true,
   depth: 0,
   pops: [],
+  finish: "auto",
+  gesture: "none",
+  holdKind: "",
+  holdStart: 0,
+  holdAnchor: null,
+  graceUntil: 0,
+  handModel: false,
+  modelYawBase: 0,
+  modelYaw: 0,
+  modelPitch: 0,
+  voice: true,
+  listening: false,
 };
 
 /* ---------------------------------------------------------------- three */
@@ -122,7 +134,7 @@ function videoRect() {
   const ch = glCanvas.clientHeight;
   const vw = video.videoWidth || 1280;
   const vh = video.videoHeight || 720;
-  const scale = Math.max(cw / vw, ch / vh);
+  const scale = Math.min(cw / vw, ch / vh);
   const w = vw * scale;
   const h = vh * scale;
   return { x: (cw - w) / 2, y: (ch - h) / 2, w, h };
@@ -137,6 +149,108 @@ function toast(message, kind = "", ms = 3600) {
     el.classList.add("out");
     setTimeout(() => el.remove(), 320);
   }, ms);
+}
+
+/* ---------------------------------------------------------------- voice */
+
+const speech = {
+  voice: null,
+  busy: false,
+  pick() {
+    const list = window.speechSynthesis?.getVoices?.() || [];
+    this.voice =
+      list.find((v) => /^en/i.test(v.lang) && /samantha|google|aria|zira|female/i.test(v.name)) ||
+      list.find((v) => /^en/i.test(v.lang)) ||
+      null;
+  },
+  say(text) {
+    if (!S.voice || !text || !window.speechSynthesis) return;
+    try {
+      const synth = window.speechSynthesis;
+      synth.cancel();
+      const utter = new SpeechSynthesisUtterance(String(text).slice(0, 240));
+      if (this.voice) utter.voice = this.voice;
+      utter.rate = 1.05;
+      utter.pitch = 1;
+      utter.volume = 0.95;
+      utter.onstart = () => (this.busy = true);
+      utter.onend = () => (this.busy = false);
+      utter.onerror = () => (this.busy = false);
+      synth.speak(utter);
+    } catch {
+      this.busy = false;
+    }
+  },
+};
+
+if (window.speechSynthesis) {
+  speech.pick();
+  window.speechSynthesis.onvoiceschanged = () => speech.pick();
+}
+
+let recognizer = null;
+
+function startListening() {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) {
+    $("opt-listen").checked = false;
+    toast("Voice commands need Chrome or Edge", "warn");
+    return;
+  }
+  recognizer = new Recognition();
+  recognizer.lang = "en-US";
+  recognizer.continuous = true;
+  recognizer.interimResults = false;
+  recognizer.onresult = (event) => {
+    if (speech.busy) return;
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      if (event.results[i].isFinal) runVoiceCommand(event.results[i][0].transcript.toLowerCase());
+    }
+  };
+  recognizer.onerror = (event) => {
+    // no-speech is normal silence; anything else means we should stop trying
+    if (event.error === "no-speech" || event.error === "aborted") return;
+    stopListening();
+    $("opt-listen").checked = false;
+    toast(`Voice commands off (${event.error})`, "warn");
+  };
+  recognizer.onend = () => {
+    if (S.listening) {
+      try {
+        recognizer.start();
+      } catch {
+        /* already restarted */
+      }
+    }
+  };
+  S.listening = true;
+  try {
+    recognizer.start();
+  } catch {
+    /* start() can throw while the previous session shuts down */
+  }
+  toast('Listening — say "generate", "clear", "undo"', "", 3200);
+}
+
+function stopListening() {
+  S.listening = false;
+  try {
+    recognizer?.stop();
+  } catch {
+    /* ignore */
+  }
+  recognizer = null;
+}
+
+function runVoiceCommand(text) {
+  if (/\b(clear|erase|reset|start over|delete all)\b/.test(text)) clearStrokes();
+  else if (/\bundo\b/.test(text)) undo();
+  else if (/\b(generate|build|make|create|render)\b/.test(text)) generate();
+  else if (/\b(back to drawing|draw again|edit)\b/.test(text)) backToDrawing();
+  else if (/\b(stop|freeze)\b/.test(text)) setAutoRotate(false);
+  else if (/\b(spin|rotate|turn)\b/.test(text)) setAutoRotate(true);
+  else return;
+  toast(`“${text.trim()}”`, "", 1600);
 }
 
 /* ------------------------------------------------------------ strokes */
@@ -250,6 +364,7 @@ function endStroke() {
     const points = S.live;
     S.strokes.push(points);
     sketchGroup.add(buildStrokeMesh(points, S.strokes.length - 1));
+    S.graceUntil = performance.now() + 900;
     updateCount();
     navigator.vibrate?.(8);
   }
@@ -261,6 +376,8 @@ function undo() {
   if (S.drawing) endStroke();
   const last = S.strokes.pop();
   if (!last) return;
+  S.graceUntil = performance.now() + 700;
+  speech.say("Undone");
   const meshes = sketchGroup.children;
   const mesh = meshes[meshes.length - 1];
   if (mesh) {
@@ -270,13 +387,14 @@ function undo() {
   updateCount();
 }
 
-function clearStrokes() {
+function clearStrokes(announce = true) {
   S.drawing = false;
   S.live = null;
   S.liveMesh = null;
   S.strokes = [];
   disposeGroup(sketchGroup);
   updateCount();
+  if (announce) speech.say("Cleared");
 }
 
 function updateCount() {
@@ -298,16 +416,53 @@ let camStream = null;
 
 async function initCamera() {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("no camera API");
-  camStream = await navigator.mediaDevices.getUserMedia({
-    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+  const wide = {
+    video: {
+      facingMode: "user",
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
+      frameRate: { ideal: 30 },
+      resizeMode: "none",
+    },
     audio: false,
-  });
+  };
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia(wide);
+  } catch (err) {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user" },
+      audio: false,
+    });
+  }
+  await tuneTrack();
   video.srcObject = camStream;
   await video.play();
   await new Promise((resolve) => {
     if (video.readyState >= 2) return resolve();
     video.onloadedmetadata = () => resolve();
   });
+}
+
+async function tuneTrack() {
+  const track = camStream?.getVideoTracks?.()[0];
+  if (!track) return;
+  const caps = track.getCapabilities?.() || {};
+  const advanced = [];
+  if (caps.zoom) advanced.push({ zoom: caps.zoom.min });
+  if (caps.focusMode?.includes("continuous")) advanced.push({ focusMode: "continuous" });
+  if (caps.exposureMode?.includes("continuous")) advanced.push({ exposureMode: "continuous" });
+  if (caps.whiteBalanceMode?.includes("continuous")) {
+    advanced.push({ whiteBalanceMode: "continuous" });
+  }
+  if (advanced.length) {
+    try {
+      await track.applyConstraints({ advanced });
+    } catch {
+      /* the camera does not have to honour every hint */
+    }
+  }
+  const settings = track.getSettings?.() || {};
+  if (settings.width) S.camRes = `${settings.width}x${settings.height}`;
 }
 
 async function initHands() {
@@ -338,7 +493,7 @@ async function initHands() {
 }
 
 function trackHands() {
-  if (S.generated || !handLandmarker || video.readyState < 2) return;
+  if (!handLandmarker || video.readyState < 2) return;
   if (video.currentTime === lastVideoTime) return;
   lastVideoTime = video.currentTime;
   try {
@@ -370,17 +525,94 @@ function landmarkToWorld(lm) {
   return normToWorld(nx, ny, z);
 }
 
+const HOLD_MS = 1100;
+
+function classifyHand(lm, pinch) {
+  const extended = (tip, pip) => dist2(lm[tip], lm[0]) > dist2(lm[pip], lm[0]) * 1.15;
+  const fingers = [extended(8, 6), extended(12, 10), extended(16, 14), extended(20, 18)]
+    .filter(Boolean).length;
+  // a closed fist puts the thumb next to the index, so test it before the pinch
+  if (fingers === 0) return "fist";
+  if (pinch < 0.55) return "pinch";
+  if (fingers >= 3) return "palm";
+  return "point";
+}
+
+function tickHold(kind, onFire) {
+  if (!kind) {
+    S.holdKind = "";
+    S.holdStart = 0;
+    S.holdAnchor = null;
+    return;
+  }
+  const wrist = S.hand[0];
+  if (S.holdKind !== kind) {
+    S.holdKind = kind;
+    S.holdStart = performance.now();
+    S.holdAnchor = { x: wrist.x, y: wrist.y };
+    return;
+  }
+  const drift = Math.hypot(wrist.x - S.holdAnchor.x, wrist.y - S.holdAnchor.y);
+  if (drift > 0.09) {
+    S.holdStart = performance.now();
+    S.holdAnchor = { x: wrist.x, y: wrist.y };
+    return;
+  }
+  if (performance.now() - S.holdStart < HOLD_MS) return;
+  S.holdKind = "";
+  S.holdStart = 0;
+  S.holdAnchor = null;
+  onFire();
+}
+
+function holdProgress() {
+  if (!S.holdKind) return 0;
+  return clamp((performance.now() - S.holdStart) / HOLD_MS, 0, 1);
+}
+
+let chipLabel = "";
+function updateGestureChip() {
+  const chip = $("chip-gest");
+  const show = S.mode === "hand" && !!S.hand;
+  chip.classList.toggle("show", show);
+  chip.classList.toggle("act", !!S.holdKind);
+  const label = show ? S.gesture : "";
+  if (label !== chipLabel) {
+    chipLabel = label;
+    chip.textContent = label;
+  }
+}
+
 function processHand() {
   if (!S.hand) {
     S.smoothed = false;
+    S.gesture = "none";
+    S.handModel = false;
+    tickHold("", () => {});
+    updateGestureChip();
     return;
   }
-  const tip = S.hand[8];
-  const thumb = S.hand[4];
-  const palm = Math.max(dist2(S.hand[0], S.hand[9]), 0.02);
-  const pinch = dist2(tip, thumb) / palm;
 
-  const raw = landmarkToWorld(tip);
+  const lm = S.hand;
+  const palm = Math.max(dist2(lm[0], lm[9]), 0.02);
+  const pinch = dist2(lm[8], lm[4]) / palm;
+  const gesture = classifyHand(lm, pinch);
+  S.gesture = gesture;
+  updateGestureChip();
+
+  if (S.generated) {
+    if (!S.handModel) {
+      S.handModel = true;
+      S.modelYawBase = modelGroup.rotation.y;
+    }
+    S.modelYaw = (1 - lm[8].x - 0.5) * 2.6;
+    S.modelPitch = clamp((lm[8].y - 0.5) * 1.1, -0.55, 0.55);
+    tickHold(gesture === "fist" ? "back" : "", () => backToDrawing());
+    return;
+  }
+
+  S.handModel = false;
+  const raw = landmarkToWorld(lm[8]);
   if (!S.smoothed || !S.drawing) {
     S.smooth.copy(raw);
     S.smoothed = true;
@@ -388,12 +620,23 @@ function processHand() {
     S.smooth.lerp(raw, 0.32);
   }
 
+  const canHold = performance.now() > S.graceUntil;
+
   if (!S.drawing && pinch < 0.52) {
+    tickHold("", () => {});
     startStroke(S.smooth.clone());
   } else if (S.drawing && pinch > 0.74) {
+    tickHold("", () => {});
     endStroke();
   } else if (S.drawing) {
+    tickHold("", () => {});
     addStrokePoint(S.smooth);
+  } else if (canHold && gesture === "palm") {
+    tickHold("clear", () => clearStrokes());
+  } else if (canHold && gesture === "fist") {
+    tickHold("undo", () => undo());
+  } else {
+    tickHold("", () => {});
   }
 }
 
@@ -466,6 +709,20 @@ function drawHud() {
     hud.beginPath();
     hud.arc(tx, ty, 4, 0, Math.PI * 2);
     hud.fill();
+
+    if (S.holdKind) {
+      const progress = holdProgress();
+      hud.beginPath();
+      hud.arc(tx, ty, 30, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+      hud.strokeStyle = "rgba(168, 255, 143, 0.95)";
+      hud.lineWidth = 3;
+      hud.lineCap = "round";
+      hud.stroke();
+      hud.fillStyle = "rgba(168, 255, 143, 0.95)";
+      hud.font = "600 10px 'JetBrains Mono', monospace";
+      hud.textAlign = "center";
+      hud.fillText(S.holdKind.toUpperCase(), tx, ty - 42);
+    }
   }
 
   if (S.mode === "hand" && !S.hand && !S.generated) {
@@ -473,7 +730,7 @@ function drawHud() {
     hud.fillStyle = `rgba(139, 152, 174, ${pulse})`;
     hud.font = "11px 'JetBrains Mono', monospace";
     hud.textAlign = "center";
-    hud.fillText("raise your hand into frame", w / 2, h - 150);
+    hud.fillText("raise your hand — pinch draws · palm clears · fist undoes", w / 2, h - 150);
   }
 }
 
@@ -527,6 +784,77 @@ const SHAPES = {
   ring: () => new THREE.RingGeometry(0.44, 0.5, 64),
 };
 
+const MATERIAL_PRESETS = {
+  metal: { metalness: 0.95, roughness: 0.24, envMapIntensity: 1.1 },
+  chrome: { metalness: 1, roughness: 0.05, envMapIntensity: 1.5 },
+  // transmission costs an extra scene pass per frame, so glass fakes it with
+  // opacity + a bright environment instead
+  glass: {
+    metalness: 0, roughness: 0.07, opacity: 0.4, transparent: true,
+    clearcoat: 1, clearcoatRoughness: 0.05, envMapIntensity: 1.9,
+  },
+  ceramic: {
+    metalness: 0.04, roughness: 0.3, clearcoat: 1,
+    clearcoatRoughness: 0.1, envMapIntensity: 0.9,
+  },
+  plastic: { metalness: 0, roughness: 0.42, clearcoat: 0.6, clearcoatRoughness: 0.25 },
+  matte: { metalness: 0, roughness: 0.95, envMapIntensity: 0.5 },
+  stone: { metalness: 0, roughness: 0.85, flatShading: true, envMapIntensity: 0.6 },
+  hologram: {
+    metalness: 0.35, roughness: 0.1, iridescence: 1, iridescenceIOR: 1.6,
+    transparent: true, opacity: 0.72, envMapIntensity: 1.6,
+  },
+  velvet: { metalness: 0, roughness: 0.9, sheen: 1, sheenRoughness: 0.35, sheenColor: 0xffffff },
+  neon: {},
+};
+
+const PHYSICAL_KEYS = [
+  "transmission", "ior", "thickness", "clearcoat", "clearcoatRoughness",
+  "iridescence", "iridescenceIOR", "sheen", "sheenRoughness", "sheenColor", "flatShading",
+];
+
+function makeModelMaterial(obj) {
+  const presetName =
+    obj.shape === "stroke" ? "neon" : S.finish !== "auto" ? S.finish : obj.material;
+  const preset = MATERIAL_PRESETS[presetName] || {};
+
+  const params = {
+    color: new THREE.Color(obj.color),
+    metalness: preset.metalness ?? obj.metalness,
+    roughness: preset.roughness ?? obj.roughness,
+    emissive: new THREE.Color(obj.emissive),
+    emissiveIntensity: obj.emissiveIntensity,
+    transparent: preset.transparent ?? obj.opacity < 1,
+    opacity: preset.opacity ?? obj.opacity,
+    envMapIntensity: preset.envMapIntensity ?? 0.65,
+    side: THREE.DoubleSide,
+    wireframe: S.wireframe,
+  };
+  for (const key of PHYSICAL_KEYS) {
+    if (preset[key] !== undefined) params[key] = preset[key];
+  }
+
+  const material = new THREE.MeshPhysicalMaterial(params);
+
+  if (presetName === "neon") {
+    const glow = new THREE.Color(obj.emissive).getHex() ? obj.emissive : obj.color;
+    material.color.multiplyScalar(0.3);
+    material.emissive = new THREE.Color(glow);
+    material.emissiveIntensity = clamp(obj.emissiveIntensity || 0.75, 0.5, 1.2);
+    material.toneMapped = false;
+  }
+  return material;
+}
+
+function applyFinish() {
+  if (!S.generated) return;
+  for (const mesh of modelGroup.children) {
+    if (!mesh.userData.obj) continue;
+    mesh.material.dispose();
+    mesh.material = makeModelMaterial(mesh.userData.obj);
+  }
+}
+
 function buildModel(spec) {
   S.spec = spec;
   S.pops = [];
@@ -547,26 +875,9 @@ function buildModel(spec) {
       geometry = (SHAPES[obj.shape] || SHAPES.box)();
     }
 
-    const material = new THREE.MeshStandardMaterial({
-      color: obj.color,
-      metalness: obj.metalness,
-      roughness: obj.roughness,
-      emissive: obj.emissive,
-      emissiveIntensity: obj.emissiveIntensity,
-      transparent: obj.opacity < 1,
-      opacity: obj.opacity,
-      envMapIntensity: 0.65,
-      side: THREE.DoubleSide,
-      wireframe: S.wireframe,
-    });
-
-    if (obj.shape === "stroke") {
-      // tube paths read as neon: keep the hue instead of letting tone mapping bleach it
-      material.toneMapped = false;
-      material.emissiveIntensity = Math.min(obj.emissiveIntensity, 0.5);
-    }
-
+    const material = makeModelMaterial(obj);
     const mesh = new THREE.Mesh(geometry, material);
+    mesh.userData.obj = obj;
     mesh.position.fromArray(obj.pos);
     mesh.rotation.fromArray(obj.rot);
     const target = new THREE.Vector3().fromArray(obj.scale);
@@ -630,7 +941,11 @@ function fitCamera(object) {
 }
 
 function backToDrawing() {
+  if (S.generated) speech.say("Back to drawing");
   S.generated = false;
+  S.handModel = false;
+  S.graceUntil = performance.now() + 1200;
+  modelGroup.rotation.set(0, 0, 0);
   document.body.classList.remove("generated");
   disposeGroup(modelGroup);
   S.pops = [];
@@ -706,6 +1021,7 @@ async function generate() {
     spec.__model = data.model;
     spec.__ms = data.ms ?? Math.round(performance.now() - started);
     buildModel(spec);
+    speech.say(`${spec.title || "Model ready"}. ${spec.description || ""}`);
 
     if (data.error) toast(data.error, "warn", 5200);
     else if (data.source === "local" && !S.key && !S.serverKey) {
@@ -713,6 +1029,7 @@ async function generate() {
     }
   } catch (err) {
     toast(`Generation failed: ${err.message}`, "err", 5200);
+    speech.say("Generation failed.");
   } finally {
     S.busy = false;
     $("btn-generate").disabled = false;
@@ -752,7 +1069,7 @@ function animate(now) {
   lastFrame = now;
 
   trackHands();
-  if (S.mode === "hand" && !S.generated) processHand();
+  if (S.mode === "hand") processHand();
 
   fpsFrames++;
   if (now - fpsAt > 500) {
@@ -766,7 +1083,13 @@ function animate(now) {
 
   if (S.generated && S.spec) {
     const anim = S.spec.animation || { type: "spin", speed: 1 };
-    if (S.autoRotate && anim.type !== "none") {
+    const handDriving = S.mode === "hand" && S.handModel && !!S.hand;
+    if (handDriving) {
+      const ease = Math.min(dt * 6, 1);
+      modelGroup.rotation.y += (S.modelYawBase + S.modelYaw - modelGroup.rotation.y) * ease;
+      modelGroup.rotation.x += (S.modelPitch - modelGroup.rotation.x) * ease;
+    }
+    if (!handDriving && S.autoRotate && anim.type !== "none") {
       const speed = anim.speed ?? 1;
       if (anim.type === "spin") modelGroup.rotation.y += dt * 0.45 * speed;
       if (anim.type === "bob") modelGroup.position.y = Math.sin(now / 900) * 0.18 * speed;
@@ -860,7 +1183,36 @@ $("opt-video").addEventListener("change", (e) => {
 });
 
 $("opt-skeleton").addEventListener("change", (e) => (S.showSkeleton = e.target.checked));
-$("opt-rotate").addEventListener("change", (e) => (S.autoRotate = e.target.checked));
+$("opt-rotate").addEventListener("change", (e) => setAutoRotate(e.target.checked));
+
+function setAutoRotate(on) {
+  S.autoRotate = on;
+  $("opt-rotate").checked = on;
+  if (on) S.handModel = false;
+}
+
+function setVoice(on) {
+  S.voice = on;
+  $("opt-voice").checked = on;
+  if (on) speech.say("Voice on");
+  else window.speechSynthesis?.cancel();
+}
+
+$("opt-voice").addEventListener("change", (e) => setVoice(e.target.checked));
+
+$("opt-listen").addEventListener("change", (e) => {
+  if (e.target.checked) startListening();
+  else stopListening();
+});
+
+$("opt-finish").addEventListener("change", (e) => {
+  S.finish = e.target.value;
+  applyFinish();
+  if (S.generated) {
+    toast(`Finish: ${e.target.selectedOptions[0].textContent}`, "", 1800);
+    speech.say(`${e.target.selectedOptions[0].textContent} finish`);
+  }
+});
 
 $("opt-wire").addEventListener("change", (e) => {
   S.wireframe = e.target.checked;
@@ -884,7 +1236,7 @@ $("btn-regenerate").addEventListener("click", generate);
 
 $("btn-demo").addEventListener("click", () => {
   if (S.generated) backToDrawing();
-  clearStrokes();
+  clearStrokes(false);
   const helix = [];
   for (let i = 0; i < 190; i++) {
     const t = i / 190;
@@ -916,6 +1268,7 @@ document.addEventListener("keydown", (e) => {
   if (k === "c") clearStrokes();
   else if (k === "z") undo();
   else if (k === "g") generate();
+  else if (k === "m") setVoice(!S.voice);
   else if (k === "escape") {
     $("panel").hidden = true;
     resultCard.hidden = true;
@@ -940,9 +1293,11 @@ async function start(mode) {
   loaderText.textContent = "loading hand model…";
   try {
     await initCamera();
+    if (S.camRes) $("chip-cam").lastChild.textContent = S.camRes.replace("x", "×");
     await initHands();
     showLoader(false);
-    toast("Hand tracking ready — pinch your thumb and index finger to draw", "", 4200);
+    toast("Hand tracking ready — pinch to draw, open palm to clear, fist to undo", "", 4200);
+    speech.say("Hand tracking ready. Pinch to draw. Open palm to clear. Make a fist to undo.");
   } catch (err) {
     showLoader(false);
     console.warn(err);
@@ -964,6 +1319,11 @@ $("btn-start-mouse").addEventListener("click", () => start("pointer"));
 async function boot() {
   resize();
   applyKeyState();
+  const q = new URLSearchParams(location.search);
+  if (q.get("finish")) {
+    S.finish = q.get("finish");
+    $("opt-finish").value = S.finish;
+  }
   requestAnimationFrame(animate);
   try {
     const res = await fetch("/api/status");

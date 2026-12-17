@@ -30,6 +30,10 @@ SHAPES = {
     "dodecahedron", "octahedron", "tetrahedron", "ring", "stroke",
 }
 ANIMATIONS = {"spin", "bob", "pulse", "float", "none"}
+MATERIALS = {
+    "metal", "chrome", "glass", "ceramic", "plastic", "matte", "neon",
+    "stone", "hologram", "velvet",
+}
 MAX_OBJECTS = 48
 MAX_STROKE_POINTS = 200
 BOUND = 6.0
@@ -101,7 +105,10 @@ def normalize_spec(raw: dict, fallback_title: str = "Untitled form") -> dict:
             "emissive": _hex(item.get("emissive"), "#000000"),
             "emissiveIntensity": _num(item.get("emissiveIntensity"), 0.0, 0, 3),
             "opacity": _num(item.get("opacity"), 1.0, 0.05, 1),
+            "material": str(item.get("material", "")).strip().lower(),
         }
+        if obj["material"] not in MATERIALS:
+            obj["material"] = ""
         if shape == "stroke":
             pts = item.get("points")
             clean = []
@@ -205,6 +212,7 @@ def local_spec(strokes, prompt: str = "") -> dict:
             "emissive": palette[i % len(palette)],
             "emissiveIntensity": 0.9,
             "opacity": 1.0,
+            "material": "neon",
         })
         if closed and perimeter > span * 1.4:
             objects.append({
@@ -218,6 +226,7 @@ def local_spec(strokes, prompt: str = "") -> dict:
                 "emissive": palette[(i + 1) % len(palette)],
                 "emissiveIntensity": 0.9,
                 "opacity": 0.35,
+                "material": "neon",
             })
 
     base_y = min_y - span * 0.28
@@ -232,6 +241,7 @@ def local_spec(strokes, prompt: str = "") -> dict:
         "emissive": palette[0],
         "emissiveIntensity": 0.1,
         "opacity": 1.0,
+        "material": "stone",
     })
     objects.append({
         "shape": "torus",
@@ -242,10 +252,12 @@ def local_spec(strokes, prompt: str = "") -> dict:
         "metalness": 0.5,
         "roughness": 0.25,
         "emissive": palette[0],
-        "emissiveIntensity": 0.9,
+        "emissiveIntensity": 0.3,
         "opacity": 1.0,
+        "material": "metal",
     })
 
+    accents = ["glass", "chrome", "hologram"]
     for i in range(3):
         angle = (i / 3) * math.tau + 0.6
         objects.append({
@@ -254,13 +266,14 @@ def local_spec(strokes, prompt: str = "") -> dict:
                     round(cy + math.sin(angle) * span * 0.5, 3),
                     round(-0.9 - i * 0.25, 3)],
             "rot": [0.4 * i, 0.7 * i, 0],
-            "scale": [0.22, 0.22, 0.22],
+            "scale": [0.3, 0.3, 0.3],
             "color": palette[(i + 2) % len(palette)],
             "metalness": 0.5,
             "roughness": 0.3,
             "emissive": palette[(i + 2) % len(palette)],
             "emissiveIntensity": 1.8,
             "opacity": 1.0,
+            "material": accents[i % len(accents)],
         })
 
     return normalize_spec({
@@ -302,7 +315,8 @@ Response schema (JSON only, no prose):
       "roughness": 0.0-1.0,
       "emissive": "#rrggbb",
       "emissiveIntensity": 0.0-3.0,
-      "opacity": 0.05-1.0
+      "opacity": 0.05-1.0,
+      "material": "metal|chrome|glass|ceramic|plastic|matte|neon|stone|hologram|velvet"
     }
   ],
   "animation": {"type": "spin|bob|pulse|float|none", "speed": 0.1-3}
@@ -316,8 +330,10 @@ Rules:
   to trace the user's own lines when fidelity matters. You may reuse the given
   points verbatim.
 - Build volume around the sketch, do not just flatten it: offset parts in z.
-- Use a deliberate 3-5 colour palette, PBR-ish materials, and a little emissive
-  accent. Keep it elegant, not a pile of random cubes.
+- Use a deliberate 3-5 colour palette and a MIX of materials: metal or chrome for
+  structure, glass or hologram for highlights, ceramic or plastic for body, stone
+  for the base, neon for accents. Vary them, do not paint everything the same.
+- Keep it elegant, not a pile of random cubes.
 - If the sketch is empty, invent something from the text hint.
 Return the JSON object only."""
 
