@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
-"""Air3D - draw in the air with your finger, get a 3D model back.
+"""Air3D scene generation: spec sanitising, local fallback and the Groq call.
 
-Serves the static front-end and proxies one call to Groq's OpenAI-compatible
-chat API, turning hand-tracked strokes into a JSON scene description.
-Falls back to a deterministic local extruder when no Groq key is available.
+Shared by the local dev server (serve.py) and the Vercel serverless
+functions in api/. Stdlib only.
 """
 
 from __future__ import annotations
@@ -12,13 +10,9 @@ import json
 import math
 import os
 import time
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib import error as urlerr
 from urllib import request as urlreq
 
-ROOT = Path(__file__).resolve().parent
-STATIC = ROOT / "static"
 PORT = int(os.environ.get("PORT", "12000"))
 GROQ_BASE = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 GROQ_URL = GROQ_BASE.rstrip("/") + "/chat/completions"
@@ -425,111 +419,59 @@ def groq_spec(api_key, strokes, prompt, aspect):
 
 
 # --------------------------------------------------------------------------
-# http
+# entry points shared by the dev server and the serverless functions
 # --------------------------------------------------------------------------
 
-class Handler(SimpleHTTPRequestHandler):
-    server_version = "air3d/1.0"
+def parse_strokes(raw) -> list:
+    strokes = []
+    if not isinstance(raw, list):
+        return strokes
+    for stroke in raw[:16]:
+        if not isinstance(stroke, list):
+            continue
+        pts = []
+        for p in stroke[:400]:
+            if isinstance(p, (list, tuple)) and len(p) >= 3:
+                pts.append([_num(p[0], 0, -BOUND, BOUND),
+                            _num(p[1], 0, -BOUND, BOUND),
+                            _num(p[2], 0, -BOUND, BOUND)])
+        if len(pts) >= 2:
+            strokes.append(pts)
+    return strokes
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=str(STATIC), **kwargs)
 
-    def log_message(self, fmt, *args):
-        print(f"[air3d] {self.address_string()} {fmt % args}")
+def status_payload() -> dict:
+    return {"server_key": bool(os.environ.get("GROQ_API_KEY")), "model": MODEL}
 
-    def end_headers(self):
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if self.path.startswith("/api/"):
-            self.send_header("Cache-Control", "no-store")
-        super().end_headers()
 
-    def _json(self, code, payload):
-        data = json.dumps(payload).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+def generate_payload(data: dict, header_key: str = "") -> dict:
+    """Strokes in, scene spec out. Never raises: Groq failures fall back to local."""
+    strokes = parse_strokes(data.get("strokes"))
+    prompt = str(data.get("prompt") or "")[:300]
+    aspect = _num(data.get("aspect"), 1.6, 0.2, 5.0)
+    key = (header_key or os.environ.get("GROQ_API_KEY") or "").strip()
 
-    def do_GET(self):
-        if self.path == "/api/status":
-            return self._json(200, {
-                "server_key": bool(os.environ.get("GROQ_API_KEY")),
-                "model": MODEL,
-            })
-        if self.path in ("/", ""):
-            self.path = "/index.html"
-        return super().do_GET()
-
-    def do_POST(self):
-        if self.path != "/api/generate":
-            return self._json(404, {"error": "not found"})
+    started = time.time()
+    if key:
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > MAX_BODY:
-                return self._json(413, {"error": "payload too large"})
-            data = json.loads(self.rfile.read(length))
-        except Exception:
-            return self._json(400, {"error": "bad json"})
+            spec, usage = groq_spec(key, strokes, prompt, aspect)
+            return {
+                "spec": spec,
+                "source": "groq",
+                "model": MODEL,
+                "ms": int((time.time() - started) * 1000),
+                "usage": usage,
+            }
+        except Exception as exc:  # bad key, rate limit, truncated JSON, ...
+            return {
+                "spec": local_spec(strokes, prompt),
+                "source": "local",
+                "error": str(exc),
+                "ms": int((time.time() - started) * 1000),
+            }
 
-        strokes = []
-        raw_strokes = data.get("strokes") or []
-        if not isinstance(raw_strokes, list):
-            raw_strokes = []
-        for stroke in raw_strokes[:16]:
-            if not isinstance(stroke, list):
-                continue
-            pts = []
-            for p in stroke[:400]:
-                if isinstance(p, (list, tuple)) and len(p) >= 3:
-                    pts.append([_num(p[0], 0, -BOUND, BOUND),
-                                _num(p[1], 0, -BOUND, BOUND),
-                                _num(p[2], 0, -BOUND, BOUND)])
-            if len(pts) >= 2:
-                strokes.append(pts)
-
-        prompt = str(data.get("prompt") or "")[:300]
-        aspect = _num(data.get("aspect"), 1.6, 0.2, 5.0)
-        key = (self.headers.get("X-Groq-Key") or os.environ.get("GROQ_API_KEY") or "").strip()
-
-        started = time.time()
-        if key:
-            try:
-                spec, usage = groq_spec(key, strokes, prompt, aspect)
-                return self._json(200, {
-                    "spec": spec,
-                    "source": "groq",
-                    "model": MODEL,
-                    "ms": int((time.time() - started) * 1000),
-                    "usage": usage,
-                })
-            except RuntimeError as exc:
-                fallback = local_spec(strokes, prompt)
-                return self._json(200, {
-                    "spec": fallback,
-                    "source": "local",
-                    "error": str(exc),
-                    "ms": int((time.time() - started) * 1000),
-                })
-
-        spec = local_spec(strokes, prompt)
-        return self._json(200, {
-            "spec": spec,
-            "source": "local",
-            "ms": int((time.time() - started) * 1000),
-        })
-
-
-def main():
-    STATIC.mkdir(exist_ok=True)
-    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[air3d] http://0.0.0.0:{PORT}  model={MODEL}  "
-          f"server_key={'yes' if os.environ.get('GROQ_API_KEY') else 'no'}")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-
-
-if __name__ == "__main__":
-    main()
+    return {
+        "spec": local_spec(strokes, prompt),
+        "source": "local",
+        "ms": int((time.time() - started) * 1000),
+    }
