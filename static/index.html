@@ -136,9 +136,27 @@
   <div><span class="gest">thumb+mid</span> next tool</div>
   <div><span class="gest">thumb+ring</span> smart shapes on/off</div>
   <div><span class="gest">thumb+pinky</span> cycle material</div>
-  <div><span class="gest">open palm</span> hold to clear · <span class="gest">fist</span> undo</div>
+  <div><span class="gest">point</span> aim at the side buttons to undo or clear</div>
   <div><span class="gest">keys</span> 1-8 tools · C clear · Z undo · Y redo · G generate · P photo</div>
 </div>
+
+<nav id="quickbar" hidden aria-label="Sketch actions">
+  <button class="qbtn" data-action="undo" aria-label="Undo" title="Undo (Z)">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 0 1 0 12h-3"/></svg>
+  </button>
+  <button class="qbtn" data-action="redo" aria-label="Redo" title="Redo (Y)">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5"/><path d="M20 9h-9a6 6 0 0 0 0 12h3"/></svg>
+  </button>
+  <button class="qbtn danger" data-action="clear" aria-label="Clear sketch" title="Clear (C)">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12"/><path d="M10 11v5M14 11v5"/></svg>
+  </button>
+  <button class="qbtn" data-action="back" aria-label="Back to drawing" title="Back to drawing" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 19l-7-7 7-7"/><path d="M3 12h12a5 5 0 0 1 0 10h-2"/></svg>
+  </button>
+  <button class="qbtn" data-action="shot" aria-label="Snapshot" title="Snapshot (P)" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="3.4"/></svg>
+  </button>
+</nav>
 
 <footer id="composer">
   <div class="composer-inner">
@@ -176,6 +194,10 @@
   <p class="eyebrow" id="result-source">generated</p>
   <h3 id="result-title">—</h3>
   <p id="result-desc"></p>
+  <div class="result-meta">
+    <div class="palette" id="result-palette" aria-hidden="true"></div>
+    <span class="anim-tag" id="result-anim"></span>
+  </div>
   <div class="result-actions">
     <button class="mini" id="btn-regenerate">Re-roll</button>
     <button class="mini" id="btn-export">Export .glb</button>
@@ -194,8 +216,9 @@
     <p class="gate-copy">
       Your webcam watches your fingertip. Pinch to start a stroke, move your hand
       through the air, release to lift the pen. Press generate and Groq rebuilds
-      what you drew as a real 3D object you can orbit and export. Hold an open
-      palm to clear, make a fist to undo — it talks back too.
+      what you drew as a real 3D object you can orbit and export. Undo and clear
+      live on the side buttons — point at one and hold for a moment, so nothing
+      disappears by accident.
     </p>
     <div class="gate-actions">
       <button id="btn-start-cam" class="primary">

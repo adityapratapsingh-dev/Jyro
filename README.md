@@ -5,8 +5,8 @@ mid-air. All 21 landmarks of up to two hands are tracked, so every finger does s
 pinch to draw, flash two fingers to orbit, spread both hands to zoom, and touch the thumb
 to the middle, ring or pinky finger to change tool, snapping or material.
 
-Strokes are tracked in three dimensions, rendered as glowing tubes, and sent to **Groq**
-(`llama-3.3-70b-versatile`), which turns the sketch into a JSON scene description — solid
+Strokes are tracked in three dimensions, rendered as glowing tubes, and sent to **Groq**,
+which turns the sketch into a JSON scene description — solid
 parts built from boxes, lathed profiles and extruded outlines. The browser rebuilds that
 scene with three.js: an orbitable, shadowed, animated model with metal, glass, ceramic,
 hologram and neon materials, which you can export as `.glb` or snapshot as `.png`.
@@ -41,7 +41,7 @@ instead of a 404.
 
 To use Groq in production, add `GROQ_API_KEY` under **Settings → Environment
 Variables** (optionally `GROQ_MODEL`, `GROQ_BASE_URL`) and redeploy. Without a key
-the function still answers: it returns the local extruder scene, so the site works
+the function still answers: it returns the local revolve scene, so the site works
 out of the box. Visitors can also paste their own key in the gear menu, which is
 sent per request as `X-Groq-Key` and never stored server-side.
 
@@ -51,12 +51,32 @@ Optional environment variables:
 | --------------- | ----------------------------------------- | -------------------------------- |
 | `PORT`          | `12000`                                   | HTTP port                        |
 | `GROQ_API_KEY`  | –                                         | server-side key (skips the UI)   |
-| `GROQ_MODEL`    | `llama-3.3-70b-versatile`                 | chat model used for the scene    |
+| `GROQ_MODEL`    | auto (best model your key can use)        | pin the chat model               |
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1`          | override for a mock/proxy        |
 
 ```bash
 GROQ_API_KEY=gsk_... python3 serve.py
 ```
+
+### Model selection
+
+Groq retires model ids without notice, and a retired id answers
+`404 The model ... does not exist`. The server never hard-codes one, so that error
+cannot come back:
+
+1. it asks `GET /models` with the key that will be used and caches the answer for
+   ten minutes;
+2. it walks a quality ranking (`openai/gpt-oss-120b`, Kimi K2, Llama 4 Maverick,
+   Qwen3, GPT-OSS 20B, …) and picks the first id the key can actually reach;
+3. if a model still 404s, it is remembered as dead for that key and the next
+   candidate is tried in the same request — a decommissioned model costs one
+   round-trip, not a failed generation;
+4. parameters a model rejects (`max_completion_tokens`, `response_format`,
+   `temperature`) are dropped and the request retried, so reasoning models and
+   JSON-mode models both work.
+
+`GROQ_MODEL` overrides the ranking and is always tried first. The response reports
+the model that actually answered in `model`.
 
 Without a key the app still runs: it falls back to a deterministic **local revolve**
 that reads the silhouette of your drawing and lathes it into a solid — a vase, a bowl, a
@@ -85,10 +105,16 @@ forwarded per request) to get real AI interpretation.
    toolbar (or keys `1`-`8`, or hold thumb + middle finger). Shape tools draw from where
    you press to where you release; `Helix` draws a real 3D coil through the depth axis.
 4. **Generate 3D** — strokes (plus an optional text hint) go to Groq, which returns
-   solid parts that rebuild the form. The camera frames the result, objects pop in one
-   by one, and the model auto-rotates.
+   solid parts that rebuild the form. The camera glides to frame the result, objects
+   pop in one by one with a small settle, and the model auto-rotates with a slow
+   breathing tilt.
 5. Orbit with the mouse or your hand, toggle wireframe, **Export .glb**, **Snapshot**, or
    go back to drawing.
+
+   **Undo, Redo and Clear live in the side rail** (and on the keyboard). Point at one
+   with your fingertip and hold for 0.6 s — a ring fills around the button — to fire it.
+   They are aimed actions, not poses, so opening your hand while drawing can no longer
+   wipe the sketch.
 
 ### Hand gestures
 
@@ -100,15 +126,15 @@ forwarded per request) to get real AI interpretation.
 | pinch thumb + **pinky**    | cycle material finish (hold)                        |
 | **peace** (index + middle) | orbit the view — while drawing and on a model       |
 | **both hands**, spread     | zoom in / out by the distance between them          |
-| **open palm**, hold        | clear the sketch (progress ring on the HUD)         |
-| **fist**, hold             | undo the last stroke                                |
-| index tip over a model     | turn the finished model; fist-hold goes back        |
+| **point** at a side button | hold 0.6 s to undo, redo or clear (ring fills)      |
+| index tip over a model     | turn the finished model; point at **back** to leave |
 
-Holds need a steady hand for 1.1 s and are ignored for a moment after a stroke, so
-opening your fingers does not wipe the drawing by accident. A thumb pinch only counts
-when that finger is reaching out to meet the thumb, so a peace sign is never mistaken
-for a tool change. The HUD draws one dot per fingertip — bright when the finger is
-extended — plus the current gesture in the top bar.
+Undo and clear used to fire from open-palm and fist poses. The tracker saw those poses
+during ordinary drawing, so the sketch vanished on its own; they are now aimed actions
+on the side rail, with a cooldown after each fire. A thumb pinch only counts when that
+finger is reaching out to meet the thumb, so a peace sign is never mistaken for a tool
+change. The HUD draws one dot per fingertip — bright when the finger is extended — plus
+the current gesture in the top bar.
 
 ### Smart shapes
 
@@ -188,11 +214,11 @@ with the error surfaced as a toast — the UI never breaks.
 Header `X-Groq-Key: gsk_…` overrides the server key for that request.
 
 ```json
-{ "spec": { … }, "source": "groq" | "local", "model": "…", "ms": 812,
-  "usage": { … }, "error": "only when Groq failed and local was used" }
+{ "spec": { … }, "source": "groq" | "local", "model": "the model that answered",
+  "ms": 812, "usage": { … }, "error": "only when Groq failed and local was used" }
 ```
 
-`GET /api/status` → `{ "server_key": bool, "model": "…" }`
+`GET /api/status` → `{ "server_key": bool, "model": "…", "preferred": ["…", …] }`
 
 ## Query parameters
 

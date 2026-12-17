@@ -6,6 +6,7 @@ functions in api/. Stdlib only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -16,8 +17,34 @@ from urllib import request as urlreq
 PORT = int(os.environ.get("PORT", "12000"))
 GROQ_BASE = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 GROQ_URL = GROQ_BASE.rstrip("/") + "/chat/completions"
-MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+MODELS_URL = GROQ_BASE.rstrip("/") + "/models"
+
+# Groq retires models without notice (llama-3.3-70b-versatile is gone), and a
+# dead id answers 404 "model does not exist". So we never hard-code a single
+# model: this list is a quality ranking, and at request time it is filtered
+# against /models so the first id Groq still serves is the one we use.
+MODEL_PREFERENCE = [
+    "openai/gpt-oss-120b",
+    "moonshotai/kimi-k2-instruct-0905",
+    "moonshotai/kimi-k2-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "qwen/qwen3-32b",
+    "openai/gpt-oss-20b",
+    "deepseek-r1-distill-llama-70b",
+    "gemma2-9b-it",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+]
+NON_CHAT = ("whisper", "tts", "guard", "embed", "rerank", "moderation")
+
+MODEL = os.environ.get("GROQ_MODEL") or MODEL_PREFERENCE[0]
 MAX_BODY = 4 * 1024 * 1024
+
+# per-key caches; keys are hashed so a raw key never sits in a dict
+_MODELS_SEEN = {}   # key id -> (expires, [model ids Groq serves])
+_MODEL_CHOICE = {}  # key id -> model id that answered successfully
+_MODEL_DEAD = {}   # key id -> model ids that answered "does not exist"
 
 SHAPES = {
     "box", "sphere", "cylinder", "cone", "torus", "capsule", "icosahedron",
@@ -212,7 +239,14 @@ def _revolve_profile(strokes, cx, min_y, max_y, levels=22):
         window = radii[max(0, i - 1): i + 2]
         smoothed.append(max(0.02, sum(window) / len(window)))
 
-    return [[round(r, 3), round(min_y + band * i, 3)] for i, r in enumerate(smoothed)]
+    # ease the two ends inward so the solid closes like a vessel instead of
+    # ending in a flat disc where the sketch was widest
+    out = []
+    for i, r in enumerate(smoothed):
+        t = i / max(len(smoothed) - 1, 1)
+        taper = min(1.0, 0.22 + 4.8 * min(t, 1 - t))
+        out.append([round(r * taper, 3), round(min_y + band * i, 3)])
+    return out
 
 
 def local_spec(strokes, prompt: str = "") -> dict:
@@ -296,7 +330,7 @@ def local_spec(strokes, prompt: str = "") -> dict:
             "shape": "stroke",
             "points": [[round(v, 3) for v in p[:3]] for p in stroke[:MAX_STROKE_POINTS]],
             "radius": max(0.02, min(0.05, span * 0.008)),
-            "pos": [0, 0, -1.7],
+            "pos": [0, 0, round(-(span * 0.55 + 2.2), 3)],
             "rot": [0, 0, 0],
             "scale": [1, 1, 1],
             "color": palette[i % len(palette)],
@@ -445,6 +479,79 @@ def describe_strokes(strokes, aspect):
     return head + "\n" + "\n".join(lines)
 
 
+def _key_id(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode()).hexdigest()[:16]
+
+
+def _list_models(api_key: str) -> list:
+    """Model ids this key can actually use. Empty list means "couldn't ask"."""
+    req = urlreq.Request(
+        MODELS_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": "air3d/1.0",
+        },
+    )
+    with urlreq.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read())
+    ids = []
+    for item in data.get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("id")
+        if not isinstance(model_id, str) or item.get("active") is False:
+            continue
+        if any(tag in model_id.lower() for tag in NON_CHAT):
+            continue
+        ids.append(model_id)
+    return ids
+
+
+def candidate_models(api_key: str, refresh: bool = False) -> list:
+    """Ordered models to try for this key: explicit override, last good one,
+    then the quality ranking, then anything else the account can reach."""
+    override = (os.environ.get("GROQ_MODEL") or "").strip()
+    kid = _key_id(api_key)
+
+    cached = _MODELS_SEEN.get(kid)
+    if refresh or not cached or cached[0] < time.time():
+        try:
+            available = _list_models(api_key)
+        except Exception:
+            available = []  # offline or the endpoint moved: guess instead
+        _MODELS_SEEN[kid] = (time.time() + 600, available)
+    else:
+        available = cached[1]
+
+    order = []
+    if override:
+        order.append(override)
+    if _MODEL_CHOICE.get(kid):
+        order.append(_MODEL_CHOICE[kid])
+    if available:
+        order += [m for m in MODEL_PREFERENCE if m in available]
+        order += [m for m in available if m not in order]
+    else:
+        order += MODEL_PREFERENCE
+
+    seen, out = set(), []
+    for model in order:
+        if model in seen or model in _MODEL_DEAD.get(kid, ()):
+            continue
+        seen.add(model)
+        out.append(model)
+    return out
+
+
+def _model_missing(message: str) -> bool:
+    text = message.lower()
+    return any(needle in text for needle in (
+        "does not exist", "model_not_found", "not found", "decommission",
+        "no longer supported", "unknown model", "invalid model",
+    ))
+
+
 def _groq_post(api_key, body):
     req = urlreq.Request(
         GROQ_URL,
@@ -456,7 +563,7 @@ def _groq_post(api_key, body):
         },
     )
     try:
-        with urlreq.urlopen(req, timeout=60) as resp:
+        with urlreq.urlopen(req, timeout=50) as resp:
             return json.loads(resp.read())
     except urlerr.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:400]
@@ -469,39 +576,93 @@ def _groq_post(api_key, body):
         raise RuntimeError(f"Groq request failed: {exc}") from exc
 
 
-def groq_spec(api_key, strokes, prompt, aspect):
-    user = describe_strokes(strokes, aspect)
-    if prompt.strip():
-        user += f"\n\nUser's words: {prompt.strip()[:300]}"
-    user += "\n\nReturn the JSON object now."
+def _post_adapting(api_key, body):
+    """Send the body, dropping parameters this particular model rejects."""
+    body = dict(body)
+    last = None
+    for _ in range(4):
+        try:
+            return _groq_post(api_key, body)
+        except RuntimeError as exc:
+            last = exc
+            msg = str(exc).lower()
+            if "max_completion_tokens" in msg and "max_completion_tokens" in body:
+                body.pop("max_completion_tokens")
+                body["max_tokens"] = 4096
+            elif "max_tokens" in msg and "max_tokens" in body:
+                body.pop("max_tokens")
+            elif "response_format" in msg and "response_format" in body:
+                body.pop("response_format")  # no JSON mode: ask nicely instead
+            elif "temperature" in msg and "temperature" in body:
+                body.pop("temperature")
+            else:
+                raise
+    raise last
 
-    body = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user},
-        ],
-        "temperature": 0.7,
-        "max_tokens": 4096,
-        "response_format": {"type": "json_object"},
-    }
-    try:
-        payload = _groq_post(api_key, body)
-    except RuntimeError as exc:
-        if "response_format" not in str(exc):
-            raise
-        body.pop("response_format")  # model without JSON mode: ask nicely instead
-        payload = _groq_post(api_key, body)
 
-    text = (payload["choices"][0]["message"]["content"] or "").strip()
+def _extract_json(text: str) -> dict:
+    text = (text or "").strip()
     if text.startswith("```"):
         text = text.split("```")[1]
         text = text[4:] if text.lower().startswith("json") else text
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end == -1:
         raise RuntimeError("Groq returned no JSON object")
-    spec = json.loads(text[start:end + 1])
-    return normalize_spec(spec), payload.get("usage", {})
+    return json.loads(text[start:end + 1])
+
+
+def groq_spec(api_key, strokes, prompt, aspect):
+    user = describe_strokes(strokes, aspect)
+    if prompt.strip():
+        user += f"\n\nUser's words: {prompt.strip()[:300]}"
+    user += "\n\nReturn the JSON object now."
+
+    kid = _key_id(api_key)
+    models = candidate_models(api_key)
+    if not models:
+        raise RuntimeError("No Groq model is available for this key. "
+                           "Check the key, or set GROQ_MODEL explicitly.")
+
+    failures = []
+    for model in models[:5]:
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user},
+            ],
+            "temperature": 0.7,
+            "max_completion_tokens": 4096,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            payload = _post_adapting(api_key, body)
+            text = (payload["choices"][0]["message"].get("content") or "")
+            spec = normalize_spec(_extract_json(text))
+        except RuntimeError as exc:
+            message = str(exc)
+            if _model_missing(message):
+                _MODEL_DEAD.setdefault(kid, set()).add(model)  # skip this 404 next time
+                failures.append(f"{model}: {message}")
+                continue
+            if "JSON" in message:
+                failures.append(f"{model}: {message}")  # answered in prose, try another
+                continue
+            raise
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            # truncated or malformed answer: another model may do better
+            failures.append(f"{model}: {type(exc).__name__}: {exc}")
+            continue
+
+        _MODEL_CHOICE[kid] = model
+        return spec, payload.get("usage", {}), model
+
+    if not failures:
+        raise RuntimeError("Groq returned nothing usable")
+    if len(failures) == 1:
+        raise RuntimeError(failures[0])
+    raise RuntimeError("No Groq model answered. " + " | ".join(failures[-3:]))
+
 
 
 # --------------------------------------------------------------------------
@@ -527,7 +688,12 @@ def parse_strokes(raw) -> list:
 
 
 def status_payload() -> dict:
-    return {"server_key": bool(os.environ.get("GROQ_API_KEY")), "model": MODEL}
+    override = (os.environ.get("GROQ_MODEL") or "").strip()
+    return {
+        "server_key": bool(os.environ.get("GROQ_API_KEY")),
+        "model": override or MODEL,
+        "preferred": MODEL_PREFERENCE[:4],
+    }
 
 
 def generate_payload(data: dict, header_key: str = "") -> dict:
@@ -540,11 +706,11 @@ def generate_payload(data: dict, header_key: str = "") -> dict:
     started = time.time()
     if key:
         try:
-            spec, usage = groq_spec(key, strokes, prompt, aspect)
+            spec, usage, model = groq_spec(key, strokes, prompt, aspect)
             return {
                 "spec": spec,
                 "source": "groq",
-                "model": MODEL,
+                "model": model,
                 "ms": int((time.time() - started) * 1000),
                 "usage": usage,
             }
