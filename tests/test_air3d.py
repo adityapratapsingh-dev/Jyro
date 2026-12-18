@@ -277,11 +277,21 @@ class ServerTest(unittest.TestCase):
             air3d.LIMITER = original
 
     def test_static_assets(self):
-        for path in ("/app.js", "/styles.css", "/icon.svg", "/manifest.webmanifest"):
+        for path in ("/app.js", "/styles.css", "/icon.svg", "/manifest.webmanifest",
+                     "/holo-utils.js", "/hologram.js", "/compositor.js"):
             with self.subTest(path=path):
                 status, headers, _ = self.call(path)
                 self.assertEqual(status, 200)
                 self.assertIn("Content-Security-Policy", headers)
+
+    def test_modules_are_javascript(self):
+        for path in ("/holo-utils.js", "/hologram.js", "/compositor.js"):
+            with self.subTest(path=path):
+                status, headers, body = self.call(path)
+                self.assertEqual(status, 200)
+                ctype = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
+                self.assertIn("javascript", ctype)
+                self.assertTrue(body.strip())
 
 
 class HeaderTest(unittest.TestCase):
@@ -294,6 +304,58 @@ class HeaderTest(unittest.TestCase):
         policy = http_util.CONTENT_SECURITY_POLICY
         for origin in ("https://cdn.jsdelivr.net", "https://storage.googleapis.com", "https://fonts.gstatic.com"):
             self.assertIn(origin, policy)
+
+
+class DeployTest(unittest.TestCase):
+    """vercel.json has to serve exactly what the shell asks for, or production
+    404s on a file that works locally."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.config = json.loads((ROOT / "vercel.json").read_text())
+        cls.html = (ROOT / "static" / "index.html").read_text()
+        cls.app = (ROOT / "static" / "app.js").read_text()
+
+    def test_every_module_has_a_rewrite(self):
+        sources = {rule["source"] for rule in self.config["rewrites"]}
+        for name in ("app.js", "holo-utils.js", "hologram.js", "compositor.js"):
+            with self.subTest(name=name):
+                self.assertIn(f"/{name}", sources)
+
+    def test_rewrite_targets_exist(self):
+        for rule in self.config["rewrites"]:
+            with self.subTest(destination=rule["destination"]):
+                self.assertTrue((ROOT / rule["destination"].lstrip("/")).is_file())
+
+    def test_modules_are_cached_but_revalidated(self):
+        sources = " ".join(rule["source"] for rule in self.config["headers"])
+        for name in ("hologram.js", "compositor.js", "holo-utils.js"):
+            with self.subTest(name=name):
+                self.assertIn(name, sources)
+
+    def test_shell_wires_the_hologram_and_feed_controls(self):
+        self.assertIn('src="/app.js"', self.html)
+        for control in ("opt-holo", "opt-holo-tint", "opt-bloom", "perf-note",
+                        "btn-feed", "btn-record", "feed-preview", "opt-feed-size", "opt-feed-fps"):
+            with self.subTest(control=control):
+                self.assertIn(f'id="{control}"', self.html)
+
+    def test_app_imports_the_modules(self):
+        for module in ("./hologram.js", "./compositor.js", "./holo-utils.js"):
+            with self.subTest(module=module):
+                self.assertIn(f'from "{module}"', self.app)
+
+    def test_composite_draws_after_the_render(self):
+        """The camera layer is only current if the composite copies the WebGL
+        canvas after it has been painted this frame."""
+        render = self.app.index("renderScene();")
+        draw = self.app.index("feed.compositor.draw(")
+        self.assertLess(render, draw)
+
+    def test_policy_allows_a_canvas_stream(self):
+        policy = http_util.CONTENT_SECURITY_POLICY
+        self.assertIn("blob:", policy)
+        self.assertIn("media-src", policy)
 
 
 if __name__ == "__main__":

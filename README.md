@@ -211,6 +211,53 @@ coordinates clamped, colours parsed, degenerate slivers dropped, object count ca
 A bad or missing key, a rate limit, or malformed JSON falls back to the local extruder
 with the error surfaced as a toast — the UI never breaks.
 
+## Hologram mode
+
+The gear panel has **Volumetric hologram**, a tint, and **Bloom glow**.
+
+`static/hologram.js` builds one `ShaderMaterial` used by both the air-drawn tubes
+and every part of a generated model:
+
+- **Fresnel rim** — `pow(1 - dot(normal, viewDir), 2.4)` drives both the colour mix
+  and the alpha, so edges glow and the core stays thin.
+- **Scanlines** — two sine bands at different rates scroll with `uTime`, so it never
+  reads as a barber pole.
+- **Additive** — `transparent`, `AdditiveBlending`, `depthWrite: false`,
+  `DoubleSide`. Overlapping shells stack into light instead of fighting over depth.
+- **Glitch** — `glitchPulse()` fires for 0.18 s every 4.2 s: a thin horizontal slice
+  shifts sideways and drops in brightness, and the whole surface flickers slightly.
+- **Tints** — cyan (default), amber, emerald. The rim is mixed 35% toward each part's
+  own colour so a two-colour model still reads as one hologram.
+
+Bloom is `EffectComposer` + `UnrealBloomPass` (threshold 0.82, strength 0.6) loaded
+from the same CDN as three. It keeps the canvas transparent — an empty corner still
+has alpha 0, so the camera shows through. If frames drop below 40 fps for two
+seconds it turns itself off, and only then starts lowering the render scale; it
+climbs back the same way once frames recover. `Render:` in the panel says which
+combination is live.
+
+## Virtual feed
+
+The **Virtual feed** controls composite the camera and the holograms into one
+stream:
+
+1. `static/compositor.js` keeps a 2D canvas at 1080p, 720p (default) or 540p,
+   cover-fit and mirrored to match the on-screen feed.
+2. Every animation frame, after `renderScene()`, it draws the camera frame and then
+   the WebGL canvas on top. `preserveDrawingBuffer` is already on for snapshots, so
+   the GL layer is readable at that point.
+3. `canvas.captureStream(30)` exposes it as a `MediaStream`.
+
+**Open feed** attaches the stream to a preview and asks for picture-in-picture, which
+is the window OBS or a screen share can capture. If the browser refuses, the preview
+stays in the panel. **Record** wraps the same stream in `MediaRecorder` (VP9, falling
+back to VP8) and downloads `air3d-holo-<stamp>.webm`; the button shows the elapsed
+time while it runs.
+
+Closing the feed stops the recorder and every track, so the camera LED goes out.
+Resizing is skipped while recording, because resizing the source canvas can end a
+live track.
+
 ## API
 
 `POST /api/generate`
@@ -262,15 +309,22 @@ only opens jsdelivr, Google storage, Google fonts and blob workers; `nosniff`;
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v   # 42 tests
+node --test tests/holo-utils.test.mjs      # 11 tests
 ```
 
-34 tests, stdlib only: spec sanitising, stroke parsing, request validation, the rate
-limiter, model ranking and dead-model memory, plus an HTTP test that starts the real
-handler on a random port and checks every route, status code and security header.
+The Python suite is stdlib only: spec sanitising, stroke parsing, request validation,
+the rate limiter, model ranking and dead-model memory, an HTTP test that starts the
+real handler on a random port and checks every route, status code and security
+header, plus deploy checks that every module the shell imports has a Vercel rewrite
+and a rewrite target that exists.
+
+The node suite covers the pure helpers the shaders and the feed depend on: palettes,
+the glitch envelope, composite sizing, the quality ladder, recorder mime choice.
 
 ## Query parameters
 
+`?holo` starts in hologram mode, `?holo=amber` picks the tint.
 `?finish=glass` opens the app with a material finish already applied (`metal`,
 `chrome`, `glass`, `ceramic`, `plastic`, `matte`, `stone`, `hologram`, `velvet`).
 Handy for sharing a look.
@@ -288,6 +342,9 @@ vercel.json        rewrites, security headers, function config
 static/index.html  shell, meta tags, import map for three.js
 static/styles.css  HUD, glass panels, gate, toasts
 static/app.js      three.js scene, tools, stroke rendering, hand tracking, model assembly
+static/hologram.js volumetric shader material (fresnel, scanlines, glitch)
+static/compositor.js  camera + WebGL composite canvas, captureStream
+static/holo-utils.js  pure helpers: presets, glitch envelope, sizing, quality, mimes
 static/icon.svg    app icon, favicon and manifest icon
 static/manifest.webmanifest
 ```

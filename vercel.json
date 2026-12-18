@@ -5,7 +5,10 @@
     { "source": "/app.js", "destination": "/static/app.js" },
     { "source": "/styles.css", "destination": "/static/styles.css" },
     { "source": "/icon.svg", "destination": "/static/icon.svg" },
-    { "source": "/manifest.webmanifest", "destination": "/static/manifest.webmanifest" }
+    { "source": "/manifest.webmanifest", "destination": "/static/manifest.webmanifest" },
+    { "source": "/holo-utils.js", "destination": "/static/holo-utils.js" },
+    { "source": "/hologram.js", "destination": "/static/hologram.js" },
+    { "source": "/compositor.js", "destination": "/static/compositor.js" }
   ],
   "headers": [
     {
@@ -25,7 +28,7 @@
       ]
     },
     {
-      "source": "/(app.js|styles.css|icon.svg|manifest.webmanifest)",
+      "source": "/(app.js|styles.css|icon.svg|manifest.webmanifest|holo-utils.js|hologram.js|compositor.js)",
       "headers": [{ "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }]
     }
   ],
