@@ -35,11 +35,18 @@ The repository ships everything Vercel needs — import it in the dashboard, pic
 framework preset (none is required) and deploy. No build step, no dependencies.
 
 ```
-vercel.json        rewrites / -> static/index.html, /app.js and /styles.css
-api/generate.py    POST /api/generate  (Python serverless function)
-api/status.py      GET  /api/status
-lib/air3d.py       scene schema, local revolve, Groq call (shared)
-serve.py           the same routes for local development
+vercel.json         rewrites / -> static/index.html and every ES module
+api/generate.py     POST /api/generate   (legacy stroke -> scene spec)
+api/hologram.py     POST /api/hologram   (parallel architect + VFX agents)
+api/command.py      POST /api/command    (short command -> action JSON)
+api/voice.py        POST /api/voice      (guarded TTS / Whisper proxy)
+api/status.py       GET  /api/status
+lib/air3d.py        scene schema, local revolve, Groq call (shared)
+lib/groq_pool.py    multi-key pool: round-robin, 429 cooldown, failover
+lib/hologram.py     blueprint/VFX/command schemas, agents, local Arc Core
+static/compiler.js  deterministic JSON -> Three.js compiler (no eval)
+static/hologram.js  volumetric shader + hand uniforms + slice
+serve.py            the same routes for local development
 ```
 
 `/` is rewritten to `static/index.html` while the URL stays `/`, and the two assets
@@ -54,17 +61,32 @@ sent per request as `X-Groq-Key` and never stored server-side.
 
 Optional environment variables:
 
-| variable        | default                                   | meaning                          |
-| --------------- | ----------------------------------------- | -------------------------------- |
-| `PORT`          | `12000`                                   | HTTP port                        |
-| `GROQ_API_KEY`  | –                                         | server-side key (skips the UI)   |
-| `GROQ_MODEL`    | auto (best model your key can use)        | pin the chat model               |
-| `GROQ_BASE_URL` | `https://api.groq.com/openai/v1`          | override for a mock/proxy        |
-| `RATE_LIMIT_PER_MINUTE` | `30`                              | requests per client per minute   |
+| variable                 | default                                      | meaning                                      |
+| ------------------------ | -------------------------------------------- | -------------------------------------------- |
+| `PORT`                   | `12000`                                      | HTTP port                                    |
+| `GROQ_API_KEYS`          | –                                            | comma-separated server key pool (never sent to the client) |
+| `GROQ_API_KEY`           | –                                            | single server key, used when the pool is empty |
+| `GROQ_MODEL`             | auto (best model your key can use)           | pin the legacy `/api/generate` model          |
+| `GROQ_ARCHITECT_MODEL`   | `openai/gpt-oss-120b`                        | blueprint architect (scene-graph JSON)        |
+| `GROQ_FAST_MODEL`        | `llama-3.1-8b-instant`                       | VFX director + command router                 |
+| `GROQ_VISION_MODEL`      | – (vision grounding off)                     | optional air-sketch image model, e.g. `meta-llama/llama-4-scout-17b-16e-instruct` |
+| `GROQ_WHISPER_MODEL`     | `whisper-large-v3-turbo`                     | optional voice transcription                  |
+| `GROQ_TTS_MODEL`         | `canopylabs/orpheus-v1-english`              | optional voice feedback                       |
+| `GROQ_BASE_URL`          | `https://api.groq.com/openai/v1`             | override for a mock/proxy                    |
+| `RATE_LIMIT_PER_MINUTE`  | `30`                                         | legacy generate requests per client per minute |
+| `HOLOGRAM_RATE_PER_MINUTE` | `12`                                       | hologram generations per client per minute    |
+| `COMMAND_RATE_PER_MINUTE`  | `60`                                       | commands per client per minute                |
+| `VOICE_RATE_PER_MINUTE`    | `20`                                       | voice calls per client per minute             |
 
 ```bash
-GROQ_API_KEY=gsk_... python3 serve.py
+GROQ_API_KEYS=gsk_1,gsk_2,gsk_3 python3 serve.py
 ```
+
+The pool rotates round-robin and parks a key for the `Retry-After` window (20 s
+default) when it answers `429`; a request retries the next healthy key up to
+`min(number_of_keys, 4)` times. A visitor's `X-Groq-Key` (the gear-menu key)
+overrides the pool for that request only. Keys are hashed in caches and scrubbed
+from every error string; `/api/status` reports only a count.
 
 ### Model selection
 
@@ -213,21 +235,57 @@ with the error surfaced as a toast — the UI never breaks.
 
 ## Hologram mode
 
-The gear panel has **Volumetric hologram**, a tint, and **Bloom glow**.
+The gear panel has **Volumetric hologram**, a palette preset (Auto, Cyan, Amber,
+Emerald), **Explode view**, **Cross-section slice**, **Telemetry labels**,
+**Bloom glow**, **Load Arc Core demo** and a **Hologram command** bar.
 
-`static/hologram.js` builds one `ShaderMaterial` used by both the air-drawn tubes
-and every part of a generated model:
+With hologram mode on, **Generate 3D** calls `POST /api/hologram`. Two agents run
+in parallel on distinct pool keys:
 
-- **Fresnel rim** — `pow(1 - dot(normal, viewDir), 2.4)` drives both the colour mix
-  and the alpha, so edges glow and the core stays thin.
-- **Scanlines** — two sine bands at different rates scroll with `uTime`, so it never
-  reads as a barber pole.
-- **Additive** — `transparent`, `AdditiveBlending`, `depthWrite: false`,
-  `DoubleSide`. Overlapping shells stack into light instead of fighting over depth.
+1. **Blueprint architect** (`GROQ_ARCHITECT_MODEL`) returns a scene graph:
+   `title`, `scale`, `summary`, `voiceLine`, and `parts[]` with a whitelisted
+   `geometry.type` (`box`, `sphere`, `cylinder`, `cone`, `torus`, `octahedron`,
+   `icosahedron`, `ring`, `tube`, `lathe`), clamped transforms, `explodeVector`,
+   `role`, `animation` and `telemetry`.
+2. **VFX director** (`GROQ_FAST_MODEL`) returns palette, fresnel, scanline,
+   flicker, particle-ring, bloom and wireframe settings.
+
+The server validates and clamps both (max 48 parts, bounded numbers, unknown
+geometry rejected), retries once on invalid JSON, and returns
+`{ blueprint, vfx, meta: { usedParallel, latencyMs, keySlotsUsed, degraded } }`.
+With no keys, or if the agents fail, it returns the deterministic **Arc Core**
+blueprint and `degraded: true`, so the UI never blanks.
+
+`static/compiler.js` turns that JSON into nested `THREE.Group`s. There is no
+`eval` and no generated JavaScript: every geometry comes from a factory switch,
+every parameter is clamped again in the browser, and per-part metadata lives in
+`userData` so explode, isolate, slice, rotate, scale and telemetry never call the
+network. Replacing a model runs a full `dispose()` traversal (geometries,
+materials, sprite textures).
+
+`static/hologram.js` builds the volumetric shader:
+
+- **Fresnel rim** — `pow(1 - |dot(normal, viewDir)|, uFresnelPower)` drives the
+  colour mix and the alpha, so edges glow and the core stays thin.
+- **Scanlines** — two sine bands at `uScanDensity` / `uScanSpeed`, scrolling with
+  `uTime`.
+- **Scan-reveal** — `uReveal` sweeps a bright line bottom-to-top over 1.2 s; every
+  fragment above it is discarded.
+- **Hand physics** — the four nearest MediaPipe fingertips are uploaded as
+  `uHandPoints[4]` each frame. Vertices near a point repel along their normal and
+  the local rim luminance spikes, so the hologram reacts to a hand without a
+  single AI call.
+- **Slice** — `uSliceY` discards everything above the cross-section plane.
 - **Glitch** — `glitchPulse()` fires for 0.18 s every 4.2 s: a thin horizontal slice
-  shifts sideways and drops in brightness, and the whole surface flickers slightly.
-- **Tints** — cyan (default), amber, emerald. The rim is mixed 35% toward each part's
-  own colour so a two-colour model still reads as one hologram.
+  shifts sideways and drops in brightness.
+- **Additive** — `transparent`, `AdditiveBlending`, `depthWrite: false`,
+  `DoubleSide`; a crisp `EdgesGeometry` CAD overlay keeps silhouettes sharp.
+- **Tints** — Auto (from the VFX director), cyan, amber, emerald.
+
+Explode interpolates each part along its `explodeVector`; telemetry callouts are
+canvas-textured sprites (capped at 8, disposed with the model); particle ticks
+are one lightweight `THREE.Points` ring per `particleRingCount`. DPR is capped at 1.5 while bloom is on and 2
+otherwise, and bloom disables itself before resolution drops.
 
 Bloom is `EffectComposer` + `UnrealBloomPass` (threshold 0.82, strength 0.6) loaded
 from the same CDN as three. It keeps the canvas transparent — an empty corner still
@@ -273,8 +331,30 @@ Header `X-Groq-Key: gsk_…` overrides the server key for that request.
   "ms": 812, "usage": { … }, "error": "only when Groq failed and local was used" }
 ```
 
-`GET /api/status` → `{ "ok": true, "version": "1.1.0", "server_key": bool, "model": "…",
-"preferred": ["…", …], "limits": { … } }`
+`POST /api/hologram`
+
+```json
+{ "prompt": "a reactor", "sketchDataUrl": "data:image/png;base64,…",
+  "depth": 0, "currentMode": "hand", "strokes": [[[x, y, z], …]] }
+```
+
+→ `{ "blueprint": { … }, "vfx": { … }, "source": "groq" | "local",
+"meta": { "usedParallel": true, "latencyMs": 2100,
+"keySlotsUsed": ["server-1", "server-2"], "degraded": false, "notes": [] } }`
+
+`POST /api/command` — `{ "command": "explode 60%", "partIds": ["core", …] }` →
+`{ "action": "explode", "targetPartId": null, "value": 0.6, "voiceLine": "…",
+"source": "groq" | "local" }`. Unknown or un-targetable commands answer `422`.
+`isolate` targets must be in `partIds`.
+
+`POST /api/voice` — `{ "text": "…" }` returns `audio/mpeg`, or
+`{ "audio": "data:audio/webm;base64,…" }` returns `{ "text": "…" }`. Without a
+server key it answers `503 { "fallback": "speechSynthesis" }`, and the browser
+speaks locally.
+
+`GET /api/status` → `{ "ok": true, "version": "1.1.0", "server_key": bool,
+"server_keys": 3, "model": "…", "preferred": ["…", …], "limits": { … },
+"hologram": { "models": { … }, "limits": { … } } }`
 
 `GET /healthz` → `{ "ok": true, "version": "…" }`, for uptime checks. No key, no
 secrets, cheap enough to poll every 30 s.
@@ -309,7 +389,7 @@ only opens jsdelivr, Google storage, Google fonts and blob workers; `nosniff`;
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -v   # 42 tests
+python3 -m unittest discover -s tests -v   # 116 tests
 node --test tests/holo-utils.test.mjs      # 11 tests
 ```
 
@@ -322,9 +402,17 @@ and a rewrite target that exists.
 The node suite covers the pure helpers the shaders and the feed depend on: palettes,
 the glitch envelope, composite sizing, the quality ladder, recorder mime choice.
 
+The hologram suite adds key-pool rotation, `Retry-After` cooldown, retry exhaustion,
+BYOK override, key redaction, blueprint/VFX/command schema clamping, the local
+command parser, parallel-agent repair/fallback, every new HTTP route, and static
+checks that `compiler.js` has no `eval`/`Function`/`innerHTML` and that
+`vercel.json` rewrites every module the shell imports.
+
 ## Query parameters
 
-`?holo` starts in hologram mode, `?holo=amber` picks the tint.
+`?holo` starts in hologram mode, `?holo=amber` picks the palette. With no Groq
+keys configured, hologram mode loads the built-in Arc Core demo immediately;
+`?demo` loads it on demand.
 `?finish=glass` opens the app with a material finish already applied (`metal`,
 `chrome`, `glass`, `ceramic`, `plastic`, `matte`, `stone`, `hologram`, `velvet`).
 Handy for sharing a look.

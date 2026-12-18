@@ -263,6 +263,9 @@ body.generated #vignette {
   background: transparent;
 }
 .row { display: flex; gap: 8px; }
+.cmd-bar { display: flex; gap: 8px; align-items: stretch; }
+.cmd-bar input[type="text"] { flex: 1 1 auto; min-width: 0; }
+.cmd-bar .mini { flex: 0 0 auto; height: 38px; }
 .divider { height: 1px; background: var(--line); margin: 16px 0; }
 
 .switch {

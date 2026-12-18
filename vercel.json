@@ -1,14 +1,42 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
-    { "source": "/", "destination": "/static/index.html" },
-    { "source": "/app.js", "destination": "/static/app.js" },
-    { "source": "/styles.css", "destination": "/static/styles.css" },
-    { "source": "/icon.svg", "destination": "/static/icon.svg" },
-    { "source": "/manifest.webmanifest", "destination": "/static/manifest.webmanifest" },
-    { "source": "/holo-utils.js", "destination": "/static/holo-utils.js" },
-    { "source": "/hologram.js", "destination": "/static/hologram.js" },
-    { "source": "/compositor.js", "destination": "/static/compositor.js" }
+    {
+      "source": "/",
+      "destination": "/static/index.html"
+    },
+    {
+      "source": "/app.js",
+      "destination": "/static/app.js"
+    },
+    {
+      "source": "/styles.css",
+      "destination": "/static/styles.css"
+    },
+    {
+      "source": "/icon.svg",
+      "destination": "/static/icon.svg"
+    },
+    {
+      "source": "/manifest.webmanifest",
+      "destination": "/static/manifest.webmanifest"
+    },
+    {
+      "source": "/holo-utils.js",
+      "destination": "/static/holo-utils.js"
+    },
+    {
+      "source": "/hologram.js",
+      "destination": "/static/hologram.js"
+    },
+    {
+      "source": "/compositor.js",
+      "destination": "/static/compositor.js"
+    },
+    {
+      "source": "/compiler.js",
+      "destination": "/static/compiler.js"
+    }
   ],
   "headers": [
     {
@@ -18,9 +46,18 @@
           "key": "Content-Security-Policy",
           "value": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://storage.googleapis.com blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         },
-        { "key": "X-Content-Type-Options", "value": "nosniff" },
-        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
-        { "key": "X-Frame-Options", "value": "DENY" },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
         {
           "key": "Permissions-Policy",
           "value": "camera=(self), microphone=(), geolocation=(), payment=()"
@@ -28,8 +65,13 @@
       ]
     },
     {
-      "source": "/(app.js|styles.css|icon.svg|manifest.webmanifest|holo-utils.js|hologram.js|compositor.js)",
-      "headers": [{ "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }]
+      "source": "/(app.js|styles.css|icon.svg|manifest.webmanifest|holo-utils.js|hologram.js|compiler.js|compositor.js)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
     }
   ],
   "functions": {

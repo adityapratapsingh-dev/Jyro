@@ -12,7 +12,7 @@ import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from lib import air3d, http_util
+from lib import air3d, hologram, http_util
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -46,36 +46,90 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, {"ok": True, "version": air3d.VERSION})
         if path == "/api/status":
             return self._json(200, air3d.status_payload())
+        if path in ("/api/generate", "/api/hologram", "/api/command", "/api/voice"):
+            return self._json(405, {"error": "use POST"}, {"Allow": "POST"})
         if path.startswith("/api/"):
             return self._json(404, {"error": "no such endpoint"})
         if path in ("/", ""):
             self.path = "/index.html"
         return super().do_GET()
 
-    def do_POST(self):
-        path = self.path.split("?")[0]
-        if path != "/api/generate":
-            if path.startswith("/api/"):
-                return self._json(404, {"error": "no such endpoint"})
-            return self._json(405, {"error": "method not allowed"})
-        allowed, retry = air3d.LIMITER.allow(http_util.client_id(self))
+    def _guarded(self, limiter, limit, validate, run, *, what="request", crash=None):
+        allowed, retry = limiter.allow(http_util.client_id(self))
         if not allowed:
             return self._json(
-                429, {"error": f"too many requests, try again in {retry}s"}, {"Retry-After": str(retry)}
+                429, {"error": f"too many {what}s, try again in {retry}s"}, {"Retry-After": str(retry)}
             )
-        payload, error, status = http_util.read_json(self, air3d.MAX_BODY)
+        payload, error, status = http_util.read_json(self, limit)
         if error:
             return self._json(status, {"error": error})
-        problem = air3d.validate_request(payload)
+        problem = validate(payload)
         if problem:
             return self._json(400, {"error": problem})
         try:
-            body = air3d.generate_payload(payload, self.headers.get("X-Groq-Key") or "")
+            return self._json(200, run(payload))
+        except hologram.HologramError as exc:
+            return self._json(422, {"error": str(exc)})
         except Exception:
             rid = http_util.request_id()
             traceback.print_exc()
-            return self._json(500, {"error": "the scene generator crashed", "request_id": rid})
-        return self._json(200, body)
+            label = crash or f"the {what}"
+            return self._json(500, {"error": f"{label} crashed", "request_id": rid})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        key = self.headers.get("X-Groq-Key") or ""
+        if path == "/api/generate":
+            return self._guarded(
+                air3d.LIMITER, air3d.MAX_BODY, air3d.validate_request,
+                lambda payload: air3d.generate_payload(payload, key), what="request",
+                crash="the scene generator",
+            )
+        if path == "/api/hologram":
+            return self._guarded(
+                hologram.HOLOGRAM_LIMITER, hologram.MAX_BODY,
+                hologram.validate_hologram_request,
+                lambda payload: hologram.generate_hologram(payload, key), what="hologram",
+                crash="the hologram engine",
+            )
+        if path == "/api/command":
+            return self._guarded(
+                hologram.COMMAND_LIMITER, 64 * 1024, hologram.validate_command_request,
+                lambda payload: hologram.route_command(payload, key), what="command",
+                crash="the command router",
+            )
+        if path == "/api/voice":
+            return self._voice(key)
+        if path.startswith("/api/"):
+            return self._json(404, {"error": "no such endpoint"})
+        return self._json(405, {"error": "method not allowed"})
+
+    def _voice(self, key):
+        allowed, retry = hologram.VOICE_LIMITER.allow(http_util.client_id(self))
+        if not allowed:
+            return self._json(
+                429, {"error": f"too many voice requests, try again in {retry}s"},
+                {"Retry-After": str(retry)},
+            )
+        payload, error, status = http_util.read_json(self, 4 * 1024 * 1024)
+        if error:
+            return self._json(status, {"error": error})
+        problem = hologram.validate_voice_request(payload)
+        if problem:
+            return self._json(400, {"error": problem})
+        try:
+            result = hologram.voice_payload(payload, key)
+        except hologram.VoiceUnavailable as exc:
+            return self._json(503, {"error": str(exc), "fallback": "speechSynthesis"})
+        except hologram.HologramError as exc:
+            return self._json(422, {"error": str(exc)})
+        except Exception:
+            rid = http_util.request_id()
+            traceback.print_exc()
+            return self._json(500, {"error": "voice failed", "request_id": rid})
+        if result[0] == "audio":
+            return http_util.send_bytes(self, 200, result[1], result[2])
+        return self._json(200, result[1])
 
     def _not_allowed(self):
         self._json(405, {"error": "method not allowed"}, {"Allow": "GET, HEAD, POST"})
