@@ -2,6 +2,11 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
+import { createHologramMaterial, updateHologram, isHologramMaterial } from "./hologram.js";
+import { createCompositor } from "./compositor.js";
+import {
+  presetFor, fitToHeight, nextQuality, pickRecorderMime, formatDuration, fileNameFor,
+} from "./holo-utils.js";
 
 /* ------------------------------------------------------------------ dom */
 
@@ -68,6 +73,9 @@ const S = {
   modelYaw: 0,
   modelPitch: 0,
   voice: true,
+  holo: false,
+  holoTint: "cyan",
+  quality: { scale: 1, bloom: true },
   listening: false,
   dwell: null,
   dwellLock: 0,
@@ -570,6 +578,9 @@ function recognizeStroke(points) {
 /* ------------------------------------------------------------ strokes */
 
 function makeStrokeMaterial(color) {
+  if (S.holo) {
+    return createHologramMaterial({ preset: S.holoTint, tint: color, scan: 34, speed: 1.8 });
+  }
   return new THREE.MeshStandardMaterial({
     color: color.clone().multiplyScalar(0.22),
     emissive: color,
@@ -593,10 +604,11 @@ function tubeFromPoints(points, radius, segments = 8) {
 }
 
 function haloLayer(points, color, radius, opacity) {
+  const tint = S.holo ? new THREE.Color(presetFor(S.holoTint).accent) : color;
   return new THREE.Mesh(
     tubeFromPoints(points, radius, 6),
     new THREE.MeshBasicMaterial({
-      color,
+      color: tint,
       transparent: true,
       opacity,
       blending: THREE.AdditiveBlending,
@@ -1504,6 +1516,15 @@ const PHYSICAL_KEYS = [
 ];
 
 function makeModelMaterial(obj) {
+  if (S.holo) {
+    const stroke = obj.shape === "stroke";
+    return createHologramMaterial({
+      preset: S.holoTint,
+      tint: obj.color,
+      opacity: stroke ? 1 : 0.92,
+      scan: stroke ? 34 : 26,
+    });
+  }
   const presetName =
     obj.shape === "stroke" ? "neon" : S.finish !== "auto" ? S.finish : obj.material;
   const preset = MATERIAL_PRESETS[presetName] || {};
@@ -1543,6 +1564,45 @@ function applyFinish() {
     mesh.material.dispose();
     mesh.material = makeModelMaterial(mesh.userData.obj);
   }
+}
+
+// Toggling the look rebuilds stroke meshes from their points: cheaper and less
+// error-prone than swapping materials on a core + two halos + caps.
+function restyleSketch() {
+  for (const child of [...sketchGroup.children]) {
+    if (child === S.liveMesh) continue;
+    disposeGroup(child);
+    sketchGroup.remove(child);
+  }
+  S.strokes.forEach((points, index) => sketchGroup.add(buildStrokeMesh(points, index)));
+}
+
+function restyleScene() {
+  restyleSketch();
+  applyFinish();
+}
+
+function setHolo(on) {
+  S.holo = !!on;
+  const box = $("opt-holo");
+  if (box) box.checked = S.holo;
+  restyleScene();
+  if (S.holo && S.quality.bloom) {
+    ensureComposer().then((ok) => {
+      if (!ok) {
+        S.quality = { ...S.quality, bloom: false };
+        if ($("opt-bloom")) $("opt-bloom").checked = false;
+      }
+      updatePerfNote();
+    });
+  }
+  if (!S.holo && S.quality.scale < 1) {
+    S.quality = { ...S.quality, scale: 1 };
+    applyQuality();
+  }
+  updatePerfNote();
+  toast(S.holo ? `Hologram · ${S.holoTint}` : "Standard materials", "", 2000);
+  speech.say(S.holo ? "hologram mode" : "standard materials");
 }
 
 function buildModel(spec) {
@@ -1839,6 +1899,11 @@ function animate(now) {
     $("chip-fps").innerHTML = `<b>${S.fps}</b> fps`;
     $("chip-hand").classList.toggle("on", !!S.hand);
     $("chip-hand").classList.toggle("live", !!S.hand);
+    qualityTick += 1;
+    if (S.holo && qualityTick % 4 === 0) adaptQuality();
+    if (feed.recorder?.state === "recording") {
+      $("btn-record").textContent = `● ${formatDuration(performance.now() - feed.startedAt)}`;
+    }
   }
 
   if (S.generated && S.spec) {
@@ -1908,7 +1973,14 @@ function animate(now) {
 
   controls.update();
   drawHud();
-  renderer.render(scene, camera);
+  if (S.holo) updateHologram(now / 1000);
+  renderScene();
+  if (feed.active) feed.compositor.draw({ mirror: true, showVideo: S.showVideo });
+}
+
+function renderScene() {
+  if (S.holo && S.quality.bloom && bloom.ready) bloom.composer.render();
+  else renderer.render(scene, camera);
 }
 
 /* --------------------------------------------------------------- resize */
@@ -1919,9 +1991,228 @@ function resize() {
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  if (bloom.composer) {
+    bloom.composer.setPixelRatio(renderer.getPixelRatio());
+    bloom.composer.setSize(w, h);
+  }
+  if (feed.active) resizeFeed();
 }
 
 window.addEventListener("resize", resize);
+
+/* --------------------------------------------------------------- bloom */
+
+const bloom = { composer: null, pass: null, ready: false, failed: false };
+
+async function ensureComposer() {
+  if (bloom.ready || bloom.failed) return bloom.ready;
+  try {
+    const [composerMod, renderMod, bloomMod, outputMod] = await Promise.all([
+      import("three/addons/postprocessing/EffectComposer.js"),
+      import("three/addons/postprocessing/RenderPass.js"),
+      import("three/addons/postprocessing/UnrealBloomPass.js"),
+      import("three/addons/postprocessing/OutputPass.js"),
+    ]);
+    const size = new THREE.Vector2(window.innerWidth, window.innerHeight);
+    bloom.composer = new composerMod.EffectComposer(renderer);
+    bloom.composer.addPass(new renderMod.RenderPass(scene, camera));
+    bloom.pass = new bloomMod.UnrealBloomPass(size, 0.6, 0.7, 0.82);
+    bloom.composer.addPass(bloom.pass);
+    bloom.composer.addPass(new outputMod.OutputPass());
+    bloom.composer.setPixelRatio(renderer.getPixelRatio());
+    bloom.composer.setSize(window.innerWidth, window.innerHeight);
+    bloom.ready = true;
+  } catch (err) {
+    bloom.failed = true;
+    console.warn("bloom unavailable", err);
+    toast("Bloom is not available in this browser", "warn", 3600);
+  }
+  updatePerfNote();
+  return bloom.ready;
+}
+
+function setBloom(on, { announce = false } = {}) {
+  const want = !!on;
+  S.quality = { ...S.quality, bloom: want };
+  const box = $("opt-bloom");
+  if (box) box.checked = want;
+  if (want) {
+    ensureComposer().then((ok) => {
+      if (!ok) {
+        S.quality = { ...S.quality, bloom: false };
+        if (box) box.checked = false;
+        updatePerfNote();
+      }
+    });
+  } else {
+    updatePerfNote();
+  }
+  if (announce) toast(want ? "Bloom on" : "Bloom off — direct render", "", 1800);
+}
+
+function applyQuality() {
+  const base = Math.min(window.devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(base * S.quality.scale);
+  resize();
+}
+
+function updatePerfNote() {
+  const note = $("perf-note");
+  if (!note) return;
+  const parts = [S.holo ? "hologram" : "standard"];
+  parts.push(S.holo && S.quality.bloom && bloom.ready ? "bloom" : "direct");
+  if (S.quality.scale < 1) parts.push(`${Math.round(S.quality.scale * 100)}% res`);
+  note.textContent = `Render: ${parts.join(" · ")}`;
+}
+
+let qualityTick = 0;
+function adaptQuality() {
+  const next = nextQuality(S.quality, S.fps);
+  if (next.bloom === S.quality.bloom && next.scale === S.quality.scale) return;
+  const lostBloom = S.quality.bloom && !next.bloom;
+  S.quality = next;
+  const box = $("opt-bloom");
+  if (box) box.checked = next.bloom;
+  applyQuality();
+  updatePerfNote();
+  if (lostBloom) toast("Bloom off — holding the frame rate", "warn", 2600);
+  else toast(`Render scale ${Math.round(next.scale * 100)}%`, "", 1800);
+}
+
+/* -------------------------------------------------------- virtual feed */
+
+const feed = {
+  compositor: null,
+  stream: null,
+  recorder: null,
+  chunks: [],
+  startedAt: 0,
+  active: false,
+};
+
+function feedHeight() {
+  return Number($("opt-feed-size")?.value) || 720;
+}
+
+function feedFps() {
+  return Number($("opt-feed-fps")?.value) || 30;
+}
+
+function resizeFeed() {
+  if (!feed.compositor) return;
+  if (feed.recorder?.state === "recording") return; // resizing a live track can end it
+  const width = video.videoWidth || window.innerWidth;
+  const height = video.videoHeight || window.innerHeight;
+  const size = fitToHeight(width, height, feedHeight());
+  feed.compositor.resize(size.width, size.height);
+}
+
+function startFeed() {
+  if (feed.active) return true;
+  if (!feed.compositor) feed.compositor = createCompositor({ video, glCanvas });
+  resizeFeed();
+  feed.compositor.draw({ mirror: true, showVideo: S.showVideo });
+  const stream = feed.compositor.capture(feedFps());
+  if (!stream) {
+    toast("This browser cannot capture the canvas", "warn", 4000);
+    return false;
+  }
+  feed.stream = stream;
+  const preview = $("feed-preview");
+  preview.hidden = false;
+  preview.srcObject = stream;
+  preview.play().catch(() => {});
+  feed.active = true;
+  $("btn-feed").textContent = "Close feed";
+  const size = feed.compositor.size();
+  toast(`Virtual feed on · ${size.width}×${size.height}`, "", 3000);
+  return true;
+}
+
+function stopFeed() {
+  if (feed.recorder && feed.recorder.state !== "inactive") {
+    feed.recorder.onstop = null;
+    feed.recorder.stop();
+  }
+  feed.recorder = null;
+  setRecordUi(false);
+  feed.stream?.getTracks().forEach((track) => track.stop());
+  feed.stream = null;
+  const preview = $("feed-preview");
+  if (preview) {
+    preview.pause();
+    preview.srcObject = null;
+    preview.hidden = true;
+  }
+  feed.active = false;
+  if ($("btn-feed")) $("btn-feed").textContent = "Open feed";
+}
+
+async function openFeed() {
+  if (feed.active) {
+    stopFeed();
+    toast("Virtual feed off", "", 1800);
+    return;
+  }
+  if (!startFeed()) return;
+  const preview = $("feed-preview");
+  try {
+    if (!document.pictureInPictureEnabled || !preview.requestPictureInPicture) {
+      throw new Error("picture-in-picture unavailable");
+    }
+    if (document.pictureInPictureElement) await document.exitPictureInPicture();
+    await preview.requestPictureInPicture();
+    toast("Popped out — capture that window in OBS", "", 4200);
+  } catch {
+    toast("No picture-in-picture here — the preview stays in this panel", "warn", 4200);
+  }
+}
+
+function setRecordUi(on) {
+  const button = $("btn-record");
+  if (!button) return;
+  button.classList.toggle("rec", on);
+  button.textContent = on ? "● 0:00" : "Record";
+}
+
+function toggleRecord() {
+  if (feed.recorder?.state === "recording") {
+    feed.recorder.stop();
+    return;
+  }
+  if (!startFeed()) return;
+  const mime = pickRecorderMime((candidate) => window.MediaRecorder?.isTypeSupported?.(candidate) ?? false);
+  if (!window.MediaRecorder || !mime) {
+    toast("This browser cannot record WebM", "warn", 4000);
+    return;
+  }
+  feed.chunks = [];
+  const recorder = new MediaRecorder(feed.stream, { mimeType: mime, videoBitsPerSecond: 6000000 });
+  recorder.ondataavailable = (event) => {
+    if (event.data && event.data.size) feed.chunks.push(event.data);
+  };
+  recorder.onstop = () => {
+    const blob = new Blob(feed.chunks, { type: "video/webm" });
+    feed.chunks = [];
+    feed.recorder = null;
+    setRecordUi(false);
+    if (!blob.size) return;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileNameFor(new Date());
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 8000);
+    toast(`Saved ${link.download}`, "", 4600);
+  };
+  recorder.start(1000);
+  feed.recorder = recorder;
+  feed.startedAt = performance.now();
+  setRecordUi(true);
+  toast(`Recording ${mime.replace("video/", "")}`, "", 2600);
+}
+
+window.addEventListener("pagehide", stopFeed);
 
 /* ------------------------------------------------------------------ ui */
 
@@ -2012,10 +2303,42 @@ $("opt-finish").addEventListener("change", (e) => {
   }
 });
 
+$("opt-holo").addEventListener("change", (e) => {
+  setHolo(e.target.checked);
+});
+
+$("opt-holo-tint").addEventListener("change", (e) => {
+  S.holoTint = e.target.value;
+  if (S.holo) restyleScene();
+  updatePerfNote();
+  toast(`Hologram tint: ${e.target.selectedOptions[0].textContent}`, "", 1800);
+  speech.say(`${e.target.selectedOptions[0].textContent} hologram`);
+});
+
+$("opt-bloom").addEventListener("change", (e) => setBloom(e.target.checked, { announce: true }));
+
+$("opt-feed-size").addEventListener("change", () => {
+  if (!feed.active) return;
+  resizeFeed();
+  const size = feed.compositor.size();
+  toast(`Feed ${size.width}×${size.height}`, "", 2000);
+});
+
+$("opt-feed-fps").addEventListener("change", () => {
+  if (!feed.active) return;
+  stopFeed(); // a stream's frame rate is fixed when it is captured
+  startFeed();
+});
+
+$("btn-feed").addEventListener("click", openFeed);
+$("btn-record").addEventListener("click", toggleRecord);
+
 $("opt-wire").addEventListener("change", (e) => {
   S.wireframe = e.target.checked;
   modelGroup.traverse((obj) => {
-    if (obj.isMesh && obj.material && "wireframe" in obj.material) obj.material.wireframe = S.wireframe;
+    if (obj.isMesh && obj.material && "wireframe" in obj.material && !isHologramMaterial(obj.material)) {
+      obj.material.wireframe = S.wireframe;
+    }
   });
 });
 
@@ -2220,10 +2543,19 @@ async function boot() {
     $("opt-finish").value = S.finish;
   }
   if (q.has("mouse")) start("pointer"); // ?mouse skips the gate for a quick demo
+  if (q.has("holo")) {
+    if (q.get("holo")) S.holoTint = q.get("holo") || S.holoTint;
+    $("opt-holo-tint").value = S.holoTint;
+    setHolo(true);
+  }
+  updatePerfNote();
   requestAnimationFrame(animate);
   loadSketch();
   if (new URLSearchParams(location.search).has("debug")) {
-    window.__air3d = { S, buildModel, setTool, shapePoints, generate, backToDrawing, snapshot };
+    window.__air3d = {
+      S, buildModel, setTool, shapePoints, generate, backToDrawing, snapshot,
+      setHolo, setBloom, startFeed, stopFeed, toggleRecord, feed, bloom, renderer,
+    };
   }
   try {
     const res = await fetch("/api/status");

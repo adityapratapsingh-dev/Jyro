@@ -765,3 +765,28 @@ body.generated #legend { display: none; }
 }
 .noscript h2 { margin: 0; font-size: 22px; letter-spacing: -0.01em; }
 .noscript p { margin: 0 auto; max-width: 46ch; color: var(--dim); font-size: 14px; line-height: 1.6; }
+
+/* virtual feed: the composite stream, shown in the panel until it is popped out */
+.feed-preview {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #05070c;
+  object-fit: cover;
+  display: block;
+}
+
+.mini.rec {
+  border-color: rgba(255, 90, 90, 0.6);
+  color: #ff8f8f;
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes rec-pulse {
+  50% { border-color: rgba(255, 90, 90, 0.2); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mini.rec { animation: none; }
+}
