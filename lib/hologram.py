@@ -22,8 +22,11 @@ MAX_BODY = 4 * 1024 * 1024
 
 ARCHITECT_MODEL = (os.environ.get("GROQ_ARCHITECT_MODEL") or "openai/gpt-oss-120b").strip()
 FAST_MODEL = (os.environ.get("GROQ_FAST_MODEL") or "llama-3.1-8b-instant").strip()
-# Empty means "vision grounding off": a sketch upload then costs no extra call.
-VISION_MODEL = (os.environ.get("GROQ_VISION_MODEL") or "").strip()
+# Set to an empty string to disable sketch grounding. The default reads the
+# air drawing, which is the single biggest quality win for prompt-only scenes.
+VISION_MODEL = os.environ.get(
+    "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"
+).strip()
 WHISPER_MODEL = (os.environ.get("GROQ_WHISPER_MODEL") or "whisper-large-v3-turbo").strip()
 TTS_MODEL = (os.environ.get("GROQ_TTS_MODEL") or "canopylabs/orpheus-v1-english").strip()
 
@@ -236,15 +239,20 @@ def validate_blueprint(raw, fallback_title: str = "Untitled hologram") -> dict:
             suffix += 1
         seen.add(pid)
         role = str(item.get("role") or "shell").strip().lower()
+        position = _vec(item.get("position"), [0, 0, 0], -BOUND, BOUND)
+        explode = _vec(item.get("explodeVector"), [0, 0, 0], -8.0, 8.0)
+        if explode == [0, 0, 0] and any(abs(value) > 0.05 for value in position):
+            # a part placed off-centre should still separate in explode view
+            explode = [round(value * 0.9, 3) for value in position]
         part = {
             "id": pid,
             "name": _text(item.get("name"), 48) or pid.replace("-", " ").title(),
             "parentId": None,
             "geometry": geometry,
-            "position": _vec(item.get("position"), [0, 0, 0], -BOUND, BOUND),
+            "position": position,
             "rotation": _vec(item.get("rotation"), [0, 0, 0], -math.tau * 2, math.tau * 2),
             "scale": _vec(item.get("scale"), [1, 1, 1], 0.05, 12.0),
-            "explodeVector": _vec(item.get("explodeVector"), [0, 0, 0], -8.0, 8.0),
+            "explodeVector": explode,
             "role": role if role in ROLES else "shell",
             "animation": _animation(item.get("animation")),
             "telemetry": _text(item.get("telemetry"), MAX_TELEMETRY) or None,
@@ -588,9 +596,15 @@ Geometry params (only these keys are read):
 - lathe: points [[radius,y],...], segments
 
 Rules:
-- 8 to 40 parts. Build ONE coherent machine or object, not a pile.
+- 14 to 36 parts. Build ONE coherent machine or object, not a pile.
+- Start with a clear primary silhouette, then secondary volumes, then small
+  greebles. Never answer with a single sphere, cube or cylinder.
 - A core at the centre, a shell or rings around it, conduits and struts connecting
   outward, emitters or hud elements as accents.
+- Keep positions inside +/-3.5 units and scales between 0.05 and 2.5 so the
+  auto-framer keeps small details visible. Use scale near 1.0 for the body.
+- Vary geometry: pair curved shells with boxy struts, use tube for conduits and
+  lathe for nozzles or caps. At least three distinct silhouette layers.
 - Use parentId only when a part should inherit another part's transform.
 - Give every part an explodeVector pointing away from the centre so an explode
   view separates cleanly. Rings explode along their axis.
@@ -808,7 +822,7 @@ def generate_hologram(data: dict, header_key: str = "", pool=None) -> dict:
         architect = executor.submit(
             _chat_json, pool, ARCHITECT_MODEL, BLUEPRINT_SYSTEM,
             _architect_user(prompt, brief, stroke_text, depth, mode),
-            timeout=ARCHITECT_SECONDS, temperature=0.6, max_tokens=4096,
+            timeout=ARCHITECT_SECONDS, temperature=0.5, max_tokens=6144,
             validate=lambda raw: validate_blueprint(
                 raw, fallback_title=prompt or "Untitled hologram"
             ),
@@ -844,7 +858,10 @@ def generate_hologram(data: dict, header_key: str = "", pool=None) -> dict:
         "vfx": vfx,
         "source": "groq",
         "model": ARCHITECT_MODEL,
-        "meta": _meta(started, used_parallel, slots, bool(notes), notes),
+        "meta": _meta(
+            started, used_parallel, slots,
+            any(not note.startswith("vision:") for note in notes), notes,
+        ),
     }
 
 

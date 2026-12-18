@@ -332,7 +332,10 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
     const holder = new THREE.Group();
     holder.name = part.id;
     holder.position.fromArray(part.position);
-    holder.rotation.fromArray(part.rotation);
+    // Yaw before tilt: an author writing [PI/2, yaw, 0] expects a horizontal
+    // ring, but default XYZ order applies the yaw first and stands it upright.
+    holder.rotation.order = "YXZ";
+    holder.rotation.set(part.rotation[0], part.rotation[1], part.rotation[2]);
     holder.scale.fromArray(part.scale);
     holder.add(mesh, edges);
     holder.userData = {
@@ -345,7 +348,9 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
       basePosition: new THREE.Vector3().fromArray(part.position),
       explodeVector: new THREE.Vector3().fromArray(part.explodeVector),
       explodeAmount: 0,
-      baseRotation: new THREE.Euler().fromArray(part.rotation),
+      baseRotation: new THREE.Euler(
+        part.rotation[0], part.rotation[1], part.rotation[2], "YXZ"
+      ),
       baseScale: new THREE.Vector3().fromArray(part.scale),
       mesh,
       edges,
