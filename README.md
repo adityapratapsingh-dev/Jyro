@@ -69,7 +69,7 @@ Optional environment variables:
 | `GROQ_MODEL`             | auto (best model your key can use)           | pin the legacy `/api/generate` model          |
 | `GROQ_ARCHITECT_MODEL`   | `openai/gpt-oss-120b`                        | blueprint architect (scene-graph JSON)        |
 | `GROQ_FAST_MODEL`        | `llama-3.1-8b-instant`                       | VFX director + command router                 |
-| `GROQ_VISION_MODEL`      | – (vision grounding off)                     | optional air-sketch image model, e.g. `meta-llama/llama-4-scout-17b-16e-instruct` |
+| `GROQ_VISION_MODEL`      | `meta-llama/llama-4-scout-17b-16e-instruct`  | air-sketch vision brief; set to an empty string to disable |
 | `GROQ_WHISPER_MODEL`     | `whisper-large-v3-turbo`                     | optional voice transcription                  |
 | `GROQ_TTS_MODEL`         | `canopylabs/orpheus-v1-english`              | optional voice feedback                       |
 | `GROQ_BASE_URL`          | `https://api.groq.com/openai/v1`             | override for a mock/proxy                    |
@@ -389,8 +389,8 @@ only opens jsdelivr, Google storage, Google fonts and blob workers; `nosniff`;
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -v   # 116 tests
-node --test tests/holo-utils.test.mjs      # 11 tests
+python3 -m unittest discover -s tests -v   # 117 tests
+node --test tests/holo-utils.test.mjs      # 12 tests
 ```
 
 The Python suite is stdlib only: spec sanitising, stroke parsing, request validation,

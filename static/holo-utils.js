@@ -1,6 +1,13 @@
 /* Pure helpers for the hologram look and the virtual feed.
    No three.js, no DOM: everything here is importable by node --test. */
 
+/* Groq keys are ASCII. Browsers reject header values containing anything
+   outside ISO-8859-1, so a smart quote or non-breaking space pasted from a
+   chat app would make fetch() throw before the request leaves the page. */
+export function normalizeApiKey(value) {
+  return String(value ?? "").replace(/[^\x21-\x7E]/g, "");
+}
+
 export const HOLO_PRESETS = {
   cyan: { rim: "#00f0ff", core: "#082b3a", accent: "#7ffcff", glow: 0.55 },
   amber: { rim: "#ffb347", core: "#3a2408", accent: "#ffd9a0", glow: 0.5 },
