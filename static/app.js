@@ -13,6 +13,7 @@ import {
 } from "./compiler.js";
 import {
   presetFor, fitToHeight, nextQuality, pickRecorderMime, formatDuration, fileNameFor,
+  normalizeApiKey,
 } from "./holo-utils.js";
 
 /* ------------------------------------------------------------------ dom */
@@ -39,6 +40,10 @@ const DEPTH_GAIN = VISIBLE_H * 1.7;
 const STROKE_RADIUS = 0.05;
 const MAX_STROKES = 60;
 const MAX_POINTS = 700;
+const STORED_KEY = normalizeApiKey(localStorage.getItem("air3d.key") || "");
+if (STORED_KEY !== (localStorage.getItem("air3d.key") || "")) {
+  localStorage.setItem("air3d.key", STORED_KEY);
+}
 
 const S = {
   mode: "idle", // idle | hand | pointer
@@ -61,12 +66,13 @@ const S = {
   spec: null,
   busy: false,
   fps: 0,
-  key: localStorage.getItem("air3d.key") || "",
+  key: STORED_KEY,
   serverKey: false,
   autoRotate: true,
   wireframe: false,
   showVideo: true,
   showSkeleton: true,
+  camReady: false,
   depth: 0,
   pops: [],
   finish: "auto",
@@ -859,7 +865,12 @@ function cameraReason(err) {
 }
 
 async function initCamera() {
-  if (!navigator.mediaDevices?.getUserMedia) throw new Error("no camera API");
+  if (!window.isSecureContext && !["localhost", "127.0.0.1"].includes(location.hostname)) {
+    const err = new Error("camera access needs https");
+    err.name = "SecurityError";
+    throw err;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("this browser exposes no camera API");
   const wide = {
     video: {
       facingMode: "user",
@@ -870,14 +881,24 @@ async function initCamera() {
     },
     audio: false,
   };
-  try {
-    camStream = await navigator.mediaDevices.getUserMedia(wide);
-  } catch (err) {
-    camStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user" },
-      audio: false,
-    });
+  const attempts = [
+    wide,
+    { video: { facingMode: "user" }, audio: false },
+    { video: true, audio: false },
+  ];
+  let lastError = null;
+  for (const constraints of attempts) {
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia(constraints);
+      lastError = null;
+      break;
+    } catch (err) {
+      lastError = err;
+      // Asking again cannot undo a denied permission or an insecure page.
+      if (["NotAllowedError", "PermissionDeniedError", "SecurityError"].includes(err?.name)) break;
+    }
   }
+  if (lastError) throw lastError;
   await tuneTrack();
   video.srcObject = camStream;
   await video.play().catch(() => {});
@@ -894,6 +915,7 @@ async function initCamera() {
       video.addEventListener("loadeddata", done);
     });
   }
+  S.camReady = true;
 }
 
 async function tuneTrack() {
@@ -1931,6 +1953,20 @@ function sketchDataUrl() {
   return url.length <= 2_000_000 ? url : undefined;
 }
 
+function groqHeaders() {
+  const key = normalizeApiKey(S.key);
+  return key ? { "X-Groq-Key": key } : {};
+}
+
+function requestFailure(err) {
+  if (err instanceof TypeError) {
+    return new Error(
+      "The saved Groq key contains characters a browser cannot send. Open Controls, paste the key again, and save."
+    );
+  }
+  return err;
+}
+
 async function requestHologram(payload, attempt = 1) {
   let res;
   try {
@@ -1939,11 +1975,12 @@ async function requestHologram(payload, attempt = 1) {
       signal: AbortSignal.timeout(60000),
       headers: {
         "Content-Type": "application/json",
-        ...(S.key ? { "X-Groq-Key": S.key } : {}),
+        ...groqHeaders(),
       },
       body: JSON.stringify(payload),
     });
   } catch (err) {
+    if (err instanceof TypeError) throw requestFailure(err);
     if (attempt < 2 && err.name !== "TimeoutError") {
       await new Promise((resolve) => setTimeout(resolve, 700));
       return requestHologram(payload, attempt + 1);
@@ -2064,7 +2101,7 @@ async function sendCommand(raw) {
       signal: AbortSignal.timeout(20000),
       headers: {
         "Content-Type": "application/json",
-        ...(S.key ? { "X-Groq-Key": S.key } : {}),
+        ...groqHeaders(),
       },
       body: JSON.stringify({ command, partIds: partIds(S.holoBlueprint) }),
     });
@@ -2074,16 +2111,21 @@ async function sendCommand(raw) {
     if ($("cmd-input")) $("cmd-input").value = "";
     toast(`${data.action}${data.value !== null && data.value !== undefined ? ` · ${JSON.stringify(data.value)}` : ""}`, "", 2000);
   } catch (err) {
-    toast(`Command failed: ${err.message}`, "err", 4200);
+    toast(`Command failed: ${requestFailure(err).message}`, "err", 4200);
   }
 }
 
 
 
 function frameModel(object) {
-  // Frame the bulk of the model, ignoring stray parts parked far from it.
-  const parts = object.children
-    .map((child) => new THREE.Box3().setFromObject(child).getBoundingSphere(new THREE.Sphere()))
+  // Frame solid parts only: telemetry sprites and particle rings sit outside
+  // the silhouette and would otherwise push the camera far back.
+  const meshes = [];
+  object.traverse((node) => {
+    if (node.isMesh) meshes.push(node);
+  });
+  const parts = meshes
+    .map((mesh) => new THREE.Box3().setFromObject(mesh).getBoundingSphere(new THREE.Sphere()))
     .filter((sphere) => Number.isFinite(sphere.radius));
 
   const center = new THREE.Vector3();
@@ -2100,7 +2142,7 @@ function frameModel(object) {
     radius = Math.max(kept[kept.length - 1] || 1, 1);
   }
 
-  const dist = (radius / Math.sin(THREE.MathUtils.degToRad(FOV / 2))) * 1.45;
+  const dist = (radius / Math.sin(THREE.MathUtils.degToRad(FOV / 2))) * 1.28;
   return {
     center,
     pos: new THREE.Vector3(center.x + dist * 0.3, center.y + dist * 0.18, center.z + dist * 0.94),
@@ -2183,11 +2225,12 @@ async function requestSpec(payload, attempt = 1) {
       signal: AbortSignal.timeout(60000),
       headers: {
         "Content-Type": "application/json",
-        ...(S.key ? { "X-Groq-Key": S.key } : {}),
+        ...groqHeaders(),
       },
       body: JSON.stringify(payload),
     });
   } catch (err) {
+    if (err instanceof TypeError) throw requestFailure(err);
     if (attempt < 2 && err.name !== "TimeoutError") {
       await new Promise((resolve) => setTimeout(resolve, 700));
       return requestSpec(payload, attempt + 1);
@@ -2704,7 +2747,8 @@ $("key-input").addEventListener("focus", (e) => {
 });
 
 $("btn-save-key").addEventListener("click", () => {
-  const value = $("key-input").value.trim();
+  const typed = $("key-input").value.trim();
+  const value = normalizeApiKey(typed);
   if (!value || value.startsWith("•")) {
     toast("Paste a Groq key first (starts with gsk_)", "warn");
     return;
@@ -2712,6 +2756,9 @@ $("btn-save-key").addEventListener("click", () => {
   if (value.length < 20) {
     toast("That key looks too short", "warn");
     return;
+  }
+  if (value !== typed) {
+    toast("Removed spaces or non-ASCII characters from the key", "warn", 5200);
   }
   S.key = value;
   localStorage.setItem("air3d.key", value);
@@ -2934,11 +2981,13 @@ async function start(mode) {
   updateCount();
 
   if (mode === "pointer") {
+    S.camReady = false;
     toast("Mouse mode — drag to draw, use the depth slider for 3D", "", 4200);
     return;
   }
 
   S.cancelled = false;
+  S.camReady = false;
   showLoader(true);
   clearInterval(loaderTimer); // the start flow writes its own progress text
   loaderCancel.hidden = false;
@@ -2970,13 +3019,27 @@ async function start(mode) {
     if (S.camRes) $("chip-cam").lastChild.textContent = S.camRes.replace("x", "×");
 
     enter("hand model", "0%");
-    await withTimeout(
-      initHands((got, total) => {
-        detail = `${Math.round((got / total) * 100)}%`;
-      }),
-      75000,
-      "hand model"
-    );
+    try {
+      await withTimeout(
+        initHands((got, total) => {
+          detail = `${Math.round((got / total) * 100)}%`;
+        }),
+        75000,
+        "hand model"
+      );
+    } catch (err) {
+      console.warn("hand model", err);
+      if (S.cancelled) return;
+      // The camera is working; only the tracker failed. Keep the preview and
+      // let pointer drawing take over instead of tearing the stream down.
+      S.mode = "pointer";
+      S.handModel = false;
+      document.body.classList.remove("mouse-mode");
+      $("chip-cam").classList.remove("on");
+      refreshQuickbar();
+      toast("Camera on — hand tracking could not load. Drag with the mouse; the camera preview stays on.", "warn", 8000);
+      return;
+    }
     if (S.cancelled) return;
 
     enter("tracker");
@@ -2987,6 +3050,7 @@ async function start(mode) {
     console.warn(err);
     if (S.cancelled) return;
     camStream?.getTracks().forEach((t) => t.stop());
+    S.camReady = false;
     S.mode = "pointer";
     document.body.classList.add("mouse-mode");
     $("chip-cam").classList.remove("on");
@@ -3002,6 +3066,7 @@ async function start(mode) {
 
 loaderCancel.addEventListener("click", () => {
   S.cancelled = true;
+  S.camReady = false;
   camStream?.getTracks().forEach((t) => t.stop());
   S.mode = "pointer";
   document.body.classList.add("mouse-mode");
@@ -3012,6 +3077,9 @@ loaderCancel.addEventListener("click", () => {
 
 $("btn-start-cam").addEventListener("click", () => start("hand"));
 $("btn-start-mouse").addEventListener("click", () => start("pointer"));
+$("chip-cam").addEventListener("click", () => {
+  if (!S.camReady && !S.busy) start("hand");
+});
 
 async function boot() {
   window.__air3dReady = true;
@@ -3021,6 +3089,13 @@ async function boot() {
     gateErr.hidden = true;
     gateErr.textContent = "";
     delete gateErr.dataset.watchdog;
+  }
+  if (gateErr && !window.isSecureContext) {
+    gateErr.hidden = false;
+    gateErr.textContent = "Camera needs HTTPS. Mouse mode works everywhere.";
+  } else if (gateErr && !navigator.mediaDevices?.getUserMedia) {
+    gateErr.hidden = false;
+    gateErr.textContent = "This browser exposes no camera API. Mouse mode works everywhere.";
   }
   resize();
   applyKeyState();

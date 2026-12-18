@@ -4,7 +4,17 @@ import assert from "node:assert/strict";
 import {
   HOLO_PRESETS, HOLO_DEFAULT, presetFor, glitchPulse, fitToHeight,
   nextQuality, pickRecorderMime, RECORDER_MIMES, formatDuration, fileNameFor,
+  normalizeApiKey,
 } from "../static/holo-utils.js";
+
+test("normalizeApiKey: strips characters that break fetch headers", () => {
+  assert.equal(normalizeApiKey(" gsk_abc123\n"), "gsk_abc123");
+  assert.equal(normalizeApiKey("gsk_\u201cabc\u201d"), "gsk_abc");
+  assert.equal(normalizeApiKey("gsk_abc\u00a0def"), "gsk_abcdef");
+  assert.equal(normalizeApiKey("gsk_abc-def_123"), "gsk_abc-def_123");
+  assert.equal(normalizeApiKey(undefined), "");
+  assert.equal(normalizeApiKey(null), "");
+});
 
 test("presets: cyan is the default and unknown names fall back to it", () => {
   assert.equal(HOLO_DEFAULT, "cyan");

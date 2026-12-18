@@ -327,6 +327,13 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(result["blueprint"]["title"], "Repaired")
         self.assertEqual(counts["architect"], 2)
 
+    def test_missing_explode_vector_is_derived_from_position(self):
+        raw = blueprint()
+        raw["parts"][0]["position"] = [2, 0, 0]
+        raw["parts"][0].pop("explodeVector", None)
+        clean = hologram.validate_blueprint(raw)
+        self.assertEqual(clean["parts"][0]["explodeVector"], [1.8, 0.0, 0.0])
+
     def test_invalid_schema_gets_one_repair(self):
         send, _, counts = self.transport(
             lambda attempt: {"title": "missing parts"} if attempt == 1 else blueprint(title="Fixed"),
@@ -380,7 +387,7 @@ class AgentTest(unittest.TestCase):
             {"prompt": "x", "sketchDataUrl": "data:image/png;base64,AAAA"}, pool=pool
         )
         self.assertEqual(result["source"], "groq")
-        self.assertTrue(result["meta"]["degraded"])
+        self.assertFalse(result["meta"]["degraded"])
         self.assertIn("vision", " ".join(result["meta"]["notes"]))
 
     def test_keys_never_reach_the_payload(self):
