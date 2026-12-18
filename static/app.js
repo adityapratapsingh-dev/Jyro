@@ -2,8 +2,15 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
-import { createHologramMaterial, updateHologram, isHologramMaterial } from "./hologram.js";
+import {
+  createHologramMaterial, updateHologram, isHologramMaterial,
+  setReveal, setRevealRange, setSlice, setHandPoints, clearHandPoints,
+} from "./hologram.js";
 import { createCompositor } from "./compositor.js";
+import {
+  compileBlueprint, DEMO_BLUEPRINT, DEFAULT_VFX, setExplode, animateParts,
+  animateRings, setTelemetryVisible, isolatePart, setPalette, partIds,
+} from "./compiler.js";
 import {
   presetFor, fitToHeight, nextQuality, pickRecorderMime, formatDuration, fileNameFor,
 } from "./holo-utils.js";
@@ -74,7 +81,19 @@ const S = {
   modelPitch: 0,
   voice: true,
   holo: false,
-  holoTint: "cyan",
+  holoTint: "auto",
+  holoBlueprint: null,
+  holoVfx: null,
+  compiled: null,
+  legacySpec: null,
+  explode: 0,
+  explodeTarget: 0,
+  slice: 0.5,
+  telemetry: true,
+  revealing: false,
+  revealStart: 0,
+  isolateRestore: null,
+  serverKeys: 0,
   quality: { scale: 1, bloom: true },
   listening: false,
   dwell: null,
@@ -640,10 +659,13 @@ function buildStrokeMesh(points, index = 0) {
 
 function disposeGroup(group) {
   group.traverse((obj) => {
-    if (obj.isMesh) {
-      obj.geometry?.dispose();
-      if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-      else obj.material?.dispose();
+    obj.geometry?.dispose();
+    const materials = Array.isArray(obj.material)
+      ? obj.material
+      : obj.material ? [obj.material] : [];
+    for (const material of materials) {
+      material.map?.dispose();
+      material.dispose();
     }
   });
   group.clear();
@@ -976,7 +998,7 @@ function trackHands() {
 
 const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
-function landmarkToWorld(lm) {
+function landmarkToWorld(lm, distance = CAM_DIST) {
   const r = videoRect();
   const px = r.x + (1 - lm.x) * r.w;
   const py = r.y + lm.y * r.h;
@@ -985,7 +1007,11 @@ function landmarkToWorld(lm) {
   let z = -(lm.z || 0) * DEPTH_GAIN;
   if (Math.abs(z) < 0.12) z = 0;
   z = clamp(z, -2.6, 2.6);
-  return normToWorld(nx, ny, z);
+  const normal = camera.getWorldDirection(new THREE.Vector3());
+  const anchor = camera.position.clone().addScaledVector(normal, distance + z);
+  _plane.setFromNormalAndCoplanarPoint(normal, anchor);
+  _ray.setFromCamera(new THREE.Vector2(nx * 2 - 1, -(ny * 2 - 1)), camera);
+  return _ray.ray.intersectPlane(_plane, _hit)?.clone() || new THREE.Vector3();
 }
 
 const HOLD_MS = 1100;
@@ -1583,10 +1609,39 @@ function restyleScene() {
 }
 
 function setHolo(on) {
-  S.holo = !!on;
+  const want = !!on;
+  S.holo = want;
   const box = $("opt-holo");
-  if (box) box.checked = S.holo;
-  restyleScene();
+  if (box) box.checked = want;
+
+  if (want) {
+    if (S.holoBlueprint) {
+      const prev = S.spec || {};
+      loadHologram(S.holoBlueprint, S.holoVfx, {
+        source: prev.__source || "local",
+        model: prev.__model || null,
+        ms: prev.__ms || 0,
+        announce: false,
+      });
+    } else {
+      restyleScene();
+    }
+  } else {
+    S.isolateRestore?.();
+    S.isolateRestore = null;
+    clearHandPoints();
+    setSlice(false);
+    setReveal(1);
+    if (S.compiled) {
+      disposeGroup(modelGroup);
+      S.compiled = null;
+      if (S.legacySpec) buildModel(S.legacySpec);
+      else clearModelView();
+    } else {
+      restyleScene();
+    }
+  }
+
   if (S.holo && S.quality.bloom) {
     ensureComposer().then((ok) => {
       if (!ok) {
@@ -1601,12 +1656,14 @@ function setHolo(on) {
     applyQuality();
   }
   updatePerfNote();
-  toast(S.holo ? `Hologram · ${S.holoTint}` : "Standard materials", "", 2000);
-  speech.say(S.holo ? "hologram mode" : "standard materials");
+  toast(want ? `Hologram · ${S.holoTint === "auto" ? "auto palette" : S.holoTint}` : "Standard materials", "", 2000);
+  speech.say(want ? "hologram mode" : "standard materials");
 }
 
 function buildModel(spec) {
   S.spec = spec;
+  S.legacySpec = spec;
+  S.compiled = null;
   S.pops = [];
   disposeGroup(modelGroup);
   modelGroup.position.set(0, 0, 0);
@@ -1678,10 +1735,19 @@ function buildModel(spec) {
   sketchGroup.visible = false;
   refreshQuickbar();
 
-  $("result-source").textContent =
-    spec.__source === "groq"
-      ? `groq · ${spec.__model || "auto"} · ${spec.__ms || 0} ms`
-      : `local revolve · ${spec.__ms || 0} ms`;
+  paintResult(spec);
+}
+
+function paintResult(spec) {
+  if (spec.__hologram) {
+    $("result-source").textContent =
+      `hologram · ${spec.__source || "local"} · ${spec.__ms || 0} ms`;
+  } else {
+    $("result-source").textContent =
+      spec.__source === "groq"
+        ? `groq · ${spec.__model || "auto"} · ${spec.__ms || 0} ms`
+        : `local revolve · ${spec.__ms || 0} ms`;
+  }
   $("result-title").textContent = spec.title || "Untitled form";
   $("result-desc").textContent = spec.description || "";
 
@@ -1692,10 +1758,327 @@ function buildModel(spec) {
     return dot;
   }));
   const anim = spec.animation || {};
-  const parts = (spec.objects || []).length;
+  const parts = spec.__parts ?? (spec.objects || []).length;
   $("result-anim").textContent = `${anim.type || "spin"} · ${parts} part${parts === 1 ? "" : "s"}`;
   resultCard.hidden = false;
 }
+
+/* ------------------------------------------------------ hologram compile */
+
+const HOLO_PALETTES = {
+  cyan: { primary: "#00f0ff", secondary: "#0a3d4d", accent: "#7ffcff" },
+  amber: { primary: "#ffb347", secondary: "#3a2408", accent: "#ffd9a0" },
+  emerald: { primary: "#39ff9e", secondary: "#082f20", accent: "#b6ffd9" },
+};
+
+function paletteFor(name) {
+  if (name === "auto") return S.holoVfx?.palette || DEFAULT_VFX.palette;
+  return HOLO_PALETTES[name] || HOLO_PALETTES.cyan;
+}
+
+function enableHolo() {
+  S.holo = true;
+  const box = $("opt-holo");
+  if (box) box.checked = true;
+}
+
+function syncExplode() {
+  const input = $("explode-input");
+  if (input) input.value = String(Math.round(S.explodeTarget * 100));
+  if ($("explode-val")) $("explode-val").textContent = `${Math.round(S.explodeTarget * 100)}%`;
+}
+
+function applySlice() {
+  const on = !!$("opt-slice")?.checked;
+  if (!on || !S.compiled) {
+    setSlice(false);
+    return;
+  }
+  const box = new THREE.Box3().setFromObject(modelGroup);
+  const y = box.max.y - (box.max.y - box.min.y) * S.slice;
+  setSlice(true, y);
+}
+
+function syncSlice() {
+  const input = $("slice-input");
+  if (input) input.value = String(Math.round(S.slice * 100));
+  if ($("slice-val")) $("slice-val").textContent = `${Math.round(S.slice * 100)}%`;
+  applySlice();
+}
+
+function clearModelView() {
+  disposeGroup(modelGroup);
+  S.compiled = null;
+  S.generated = false;
+  document.body.classList.remove("generated");
+  resultCard.hidden = true;
+  grid.visible = false;
+  shadowCatcher.visible = false;
+  controls.enabled = false;
+  glCanvas.style.pointerEvents = "none";
+  glCanvas.style.cursor = "default";
+  sketchGroup.visible = true;
+  refreshQuickbar();
+}
+
+/* Compile a validated blueprint into the scene. All interaction afterwards is
+   local: no network call happens on explode, slice, palette or telemetry. */
+function loadHologram(blueprint, vfx, {
+  source = "local", model = null, ms = 0, announce = true,
+} = {}) {
+  let compiled;
+  try {
+    compiled = compileBlueprint(blueprint, {
+      vfx: vfx || S.holoVfx || DEFAULT_VFX,
+      preset: S.holoTint === "auto" ? null : S.holoTint,
+      telemetry: S.telemetry,
+    });
+  } catch (err) {
+    toast(`Hologram rejected: ${err.message}`, "err", 5200);
+    return null;
+  }
+
+  enableHolo();
+  S.isolateRestore?.();
+  S.isolateRestore = null;
+  disposeGroup(modelGroup);
+  S.pops = [];
+  S.explode = S.explodeTarget;
+  S.compiled = compiled;
+  S.holoBlueprint = compiled.blueprint;
+  S.holoVfx = compiled.vfx;
+
+  modelGroup.add(compiled.group);
+  modelGroup.rotation.set(0, 0, 0);
+  modelGroup.scale.setScalar(1);
+
+  setRevealRange(compiled.bounds.min.y, compiled.bounds.max.y);
+  setReveal(0);
+  S.revealing = true;
+  S.revealStart = performance.now();
+  setExplode(compiled.parts, S.explode);
+  setTelemetryVisible(compiled, S.telemetry);
+  if (S.holoTint !== "auto") setPalette(compiled, paletteFor(S.holoTint));
+
+  const frame = frameModel(modelGroup);
+  flyCamera(frame.pos, frame.center, 950);
+  const bounds = new THREE.Box3().setFromObject(modelGroup);
+  grid.position.y = bounds.min.y - 0.03;
+  shadowCatcher.position.set(
+    bounds.getCenter(new THREE.Vector3()).x, bounds.min.y - 0.01, bounds.getCenter(new THREE.Vector3()).z
+  );
+  shadowCatcher.visible = true;
+  grid.visible = true;
+  grid.material.opacity = 0;
+  controls.enabled = true;
+  S.generated = true;
+  document.body.classList.add("generated");
+  glCanvas.style.pointerEvents = "auto";
+  glCanvas.style.cursor = "grab";
+  sketchGroup.visible = false;
+  refreshQuickbar();
+  applySlice();
+
+  S.spec = {
+    title: compiled.blueprint.title,
+    description: compiled.blueprint.summary,
+    palette: [
+      compiled.vfx.palette.primary, compiled.vfx.palette.secondary, compiled.vfx.palette.accent,
+    ],
+    animation: { type: "spin", speed: 1 },
+    objects: [],
+    __parts: compiled.parts.length,
+    __hologram: true,
+    __source: source,
+    __model: model,
+    __ms: ms,
+  };
+  paintResult(S.spec);
+
+  if (announce) {
+    speech.say(compiled.blueprint.voiceLine || `${compiled.blueprint.title} online.`);
+    toast(`Hologram · ${compiled.parts.length} parts · ${source}`, "", 3000);
+  }
+  return compiled;
+}
+
+function sketchDataUrl() {
+  if (!S.strokes.length) return undefined;
+  const width = 640;
+  const height = 480;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#04070c";
+  ctx.fillRect(0, 0, width, height);
+  ctx.strokeStyle = "#e8feff";
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  const point = new THREE.Vector3();
+  for (const stroke of S.strokes) {
+    ctx.beginPath();
+    stroke.forEach((p, index) => {
+      point.copy(p).project(camera);
+      const x = (point.x * 0.5 + 0.5) * width;
+      const y = (-point.y * 0.5 + 0.5) * height;
+      if (index === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  const url = canvas.toDataURL("image/png");
+  return url.length <= 2_000_000 ? url : undefined;
+}
+
+async function requestHologram(payload, attempt = 1) {
+  let res;
+  try {
+    res = await fetch("/api/hologram", {
+      method: "POST",
+      signal: AbortSignal.timeout(60000),
+      headers: {
+        "Content-Type": "application/json",
+        ...(S.key ? { "X-Groq-Key": S.key } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    if (attempt < 2 && err.name !== "TimeoutError") {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return requestHologram(payload, attempt + 1);
+    }
+    throw err;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) return data;
+  if (res.status === 404) throw new Error("the hologram API is not deployed (404)");
+  if (res.status === 429) {
+    throw new Error(`too many requests — try again in ${res.headers.get("Retry-After") || 60}s`);
+  }
+  if (res.status >= 500 && attempt < 2) {
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    return requestHologram(payload, attempt + 1);
+  }
+  throw new Error(data.error || `server ${res.status}`);
+}
+
+function loadDemoHologram() {
+  S.explode = 0;
+  S.explodeTarget = 0;
+  S.slice = 0.5;
+  syncExplode();
+  syncSlice();
+  const compiled = loadHologram(DEMO_BLUEPRINT, DEFAULT_VFX, { source: "demo" });
+  if (compiled) toast("Arc Core loaded — drag to orbit, explode or slice it", "", 4200);
+}
+
+function resetHologram() {
+  S.explode = 0;
+  S.explodeTarget = 0;
+  S.slice = 0.5;
+  S.isolateRestore?.();
+  S.isolateRestore = null;
+  S.holoTint = "auto";
+  const tint = $("opt-holo-tint");
+  if (tint) tint.value = "auto";
+  const slice = $("opt-slice");
+  if (slice) slice.checked = false;
+  modelGroup.rotation.set(0, 0, 0);
+  modelGroup.scale.setScalar(1);
+  if (S.compiled) {
+    setExplode(S.compiled.parts, 0);
+    setPalette(S.compiled, paletteFor("auto"));
+  }
+  syncExplode();
+  syncSlice();
+  setSlice(false);
+}
+
+function applyAction(action) {
+  if (!action || !action.action) return;
+  switch (action.action) {
+    case "explode":
+      S.explodeTarget = clamp(Number(action.value) || 0, 0, 1);
+      syncExplode();
+      break;
+    case "slice": {
+      S.slice = clamp(Number(action.value) || 0, 0, 1);
+      const box = $("opt-slice");
+      if (box) box.checked = true;
+      syncSlice();
+      break;
+    }
+    case "isolate":
+      S.isolateRestore?.();
+      S.isolateRestore = S.compiled ? isolatePart(S.compiled, action.targetPartId) : null;
+      break;
+    case "palette": {
+      const name = action.value;
+      if (name) {
+        S.holoTint = name;
+        const select = $("opt-holo-tint");
+        if (select && [...select.options].some((o) => o.value === name)) select.value = name;
+        if (S.compiled) setPalette(S.compiled, paletteFor(name));
+      }
+      break;
+    }
+    case "rotate":
+      if (action.value?.axis) {
+        modelGroup.rotation[action.value.axis] += THREE.MathUtils.degToRad(action.value.degrees || 0);
+      }
+      break;
+    case "scale":
+      modelGroup.scale.setScalar(clamp(Number(action.value) || 1, 0.2, 4));
+      break;
+    case "telemetry":
+      S.telemetry = !!action.value;
+      if ($("opt-telemetry")) $("opt-telemetry").checked = S.telemetry;
+      setTelemetryVisible(S.compiled, S.telemetry);
+      break;
+    case "bloom":
+      setBloom(!!action.value);
+      break;
+    case "demo":
+      loadDemoHologram();
+      return;
+    case "reset":
+      resetHologram();
+      break;
+    default:
+      break;
+  }
+  if (action.voiceLine) speech.say(action.voiceLine);
+}
+
+async function sendCommand(raw) {
+  const command = String(raw ?? $("cmd-input")?.value ?? "").trim();
+  if (!command) return;
+  if (!S.holo || !S.compiled) {
+    toast("Load a hologram first — Generate 3D or the Arc Core demo", "warn", 3600);
+    return;
+  }
+  try {
+    const res = await fetch("/api/command", {
+      method: "POST",
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        "Content-Type": "application/json",
+        ...(S.key ? { "X-Groq-Key": S.key } : {}),
+      },
+      body: JSON.stringify({ command, partIds: partIds(S.holoBlueprint) }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `server ${res.status}`);
+    applyAction(data);
+    if ($("cmd-input")) $("cmd-input").value = "";
+    toast(`${data.action}${data.value !== null && data.value !== undefined ? ` · ${JSON.stringify(data.value)}` : ""}`, "", 2000);
+  } catch (err) {
+    toast(`Command failed: ${err.message}`, "err", 4200);
+  }
+}
+
+
 
 function frameModel(object) {
   // Frame the bulk of the model, ignoring stray parts parked far from it.
@@ -1742,7 +2125,18 @@ function backToDrawing() {
   S.zoomTarget = null;
   S.graceUntil = performance.now() + 1200;
   modelGroup.rotation.set(0, 0, 0);
+  modelGroup.scale.setScalar(1);
   document.body.classList.remove("generated");
+  S.isolateRestore?.();
+  S.isolateRestore = null;
+  clearHandPoints();
+  setSlice(false);
+  setReveal(1);
+  S.revealing = false;
+  S.compiled = null;
+  S.holoBlueprint = null;
+  S.holoVfx = null;
+  S.legacySpec = null;
   disposeGroup(modelGroup);
   S.pops = [];
   S.spec = null;
@@ -1827,24 +2221,53 @@ async function generate() {
   showLoader(true);
   const started = performance.now();
 
+  const strokes = S.strokes.map(
+    (stroke) => stroke.map((p) => [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)])
+  );
+  const aspect = +(glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)).toFixed(3);
+
   try {
-    const data = await requestSpec({
-      strokes: S.strokes.map((stroke) => stroke.map((p) => [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)])),
-      prompt,
-      aspect: +(glCanvas.clientWidth / Math.max(glCanvas.clientHeight, 1)).toFixed(3),
-    });
-    if (!data.spec) throw new Error(data.error || "no scene in the response");
+    if (S.holo) {
+      const data = await requestHologram({
+        prompt,
+        depth: S.depth,
+        currentMode: S.mode,
+        aspect,
+        strokes: strokes.slice(0, 16).map((stroke) => stroke.slice(0, 400)),
+        sketchDataUrl: sketchDataUrl(),
+      });
+      if (!data.blueprint) throw new Error(data.error || "no hologram in the response");
+      const compiled = loadHologram(data.blueprint, data.vfx, {
+        source: data.source,
+        model: data.model,
+        ms: data.meta?.latencyMs ?? Math.round(performance.now() - started),
+        announce: false,
+      });
+      if (!compiled) throw new Error("the hologram could not be compiled");
+      speech.say(data.blueprint.voiceLine
+        || `${data.blueprint.title}. ${data.blueprint.summary}`);
+      if (data.meta?.degraded) {
+        const why = (data.meta.notes || []).join(" · ") || "local blueprint";
+        toast(`Degraded hologram: ${why}`, "warn", 5200);
+      } else {
+        const slots = (data.meta?.keySlotsUsed || []).join(" + ") || "keys";
+        toast(`Hologram · ${slots} · ${data.meta?.latencyMs || 0} ms`, "", 3600);
+      }
+    } else {
+      const data = await requestSpec({ strokes, prompt, aspect });
+      if (!data.spec) throw new Error(data.error || "no scene in the response");
 
-    const spec = data.spec;
-    spec.__source = data.source;
-    spec.__model = data.model;
-    spec.__ms = data.ms ?? Math.round(performance.now() - started);
-    buildModel(spec);
-    speech.say(`${spec.title || "Model ready"}. ${spec.description || ""}`);
+      const spec = data.spec;
+      spec.__source = data.source;
+      spec.__model = data.model;
+      spec.__ms = data.ms ?? Math.round(performance.now() - started);
+      buildModel(spec);
+      speech.say(`${spec.title || "Model ready"}. ${spec.description || ""}`);
 
-    if (data.error) toast(data.error, "warn", 5200);
-    else if (data.source === "local" && !S.key && !S.serverKey) {
-      toast("Local mode — add a Groq key in settings for AI interpretation", "", 4200);
+      if (data.error) toast(data.error, "warn", 5200);
+      else if (data.source === "local" && !S.key && !S.serverKey) {
+        toast("Local mode — add a Groq key in settings for AI interpretation", "", 4200);
+      }
     }
   } catch (err) {
     const msg = err.name === "TimeoutError" ? "the server did not answer in 60s" : err.message;
@@ -1890,6 +2313,18 @@ function animate(now) {
 
   trackHands();
   if (S.mode === "hand") processHand();
+  if (S.holo && S.generated && S.hands.length) {
+    const tips = [];
+    const handDepth = camera.position.distanceTo(controls.target);
+    for (const hand of S.hands) {
+      for (const index of [4, 8, 12, 16, 20]) {
+        if (hand[index]) tips.push(landmarkToWorld(hand[index], handDepth));
+      }
+    }
+    setHandPoints(tips.slice(0, 4));
+  } else if (S.holo) {
+    clearHandPoints();
+  }
 
   fpsFrames++;
   if (now - fpsAt > 500) {
@@ -1927,6 +2362,22 @@ function animate(now) {
           const base = mesh.userData.baseY ?? 0;
           mesh.position.y = base + Math.sin(now / 800 + mesh.id) * 0.12 * speed;
         });
+      }
+    }
+    if (S.compiled) {
+      if (Math.abs(S.explode - S.explodeTarget) > 0.001) {
+        S.explode = damp(S.explode, S.explodeTarget, 9, dt);
+        setExplode(S.compiled.parts, S.explode);
+      } else if (S.explode !== S.explodeTarget) {
+        S.explode = S.explodeTarget;
+        setExplode(S.compiled.parts, S.explode);
+      }
+      animateParts(S.compiled.parts, dt, now / 1000);
+      animateRings(S.compiled, dt);
+      if (S.revealing) {
+        const t = clamp((now - S.revealStart) / 1200, 0, 1);
+        setReveal(easeInOutCubic(t));
+        if (t >= 1) S.revealing = false;
       }
     }
   }
@@ -1975,7 +2426,10 @@ function animate(now) {
   drawHud();
   if (S.holo) updateHologram(now / 1000);
   renderScene();
-  if (feed.active) feed.compositor.draw({ mirror: true, showVideo: S.showVideo });
+  if (feed.active && now - feed.lastDraw >= 1000 / feedFps() - 1) {
+    feed.lastDraw = now;
+    feed.compositor.draw({ mirror: true, showVideo: S.showVideo });
+  }
 }
 
 function renderScene() {
@@ -2027,6 +2481,7 @@ async function ensureComposer() {
     console.warn("bloom unavailable", err);
     toast("Bloom is not available in this browser", "warn", 3600);
   }
+  if (bloom.ready) applyQuality();
   updatePerfNote();
   return bloom.ready;
 }
@@ -2051,7 +2506,9 @@ function setBloom(on, { announce = false } = {}) {
 }
 
 function applyQuality() {
-  const base = Math.min(window.devicePixelRatio || 1, 2);
+  // bloom adds a full-screen pass per frame, so cap DPR lower while it is on
+  const cap = S.quality.bloom ? 1.5 : 2;
+  const base = Math.min(window.devicePixelRatio || 1, cap);
   renderer.setPixelRatio(base * S.quality.scale);
   resize();
 }
@@ -2087,6 +2544,7 @@ const feed = {
   recorder: null,
   chunks: [],
   startedAt: 0,
+  lastDraw: 0,
   active: false,
 };
 
@@ -2123,6 +2581,7 @@ function startFeed() {
   preview.srcObject = stream;
   preview.play().catch(() => {});
   feed.active = true;
+  feed.lastDraw = 0;
   $("btn-feed").textContent = "Close feed";
   const size = feed.compositor.size();
   toast(`Virtual feed on · ${size.width}×${size.height}`, "", 3000);
@@ -2219,8 +2678,9 @@ window.addEventListener("pagehide", stopFeed);
 function applyKeyState() {
   const has = !!S.key || S.serverKey;
   const model = S.serverModel ? ` · ${S.serverModel.split("/").pop()}` : "";
+  const pool = S.serverKeys > 1 ? `pool ×${S.serverKeys}` : "server key";
   $("engine-note").textContent = has
-    ? `Engine: Groq · ${S.serverKey && !S.key ? "server key" : "your key"}${model}`
+    ? `Engine: Groq · ${S.serverKey && !S.key ? pool : "your key"}${model}`
     : "Engine: local (no Groq key)";
   $("key-input").value = S.key ? "•".repeat(Math.min(S.key.length, 28)) : "";
   $("key-note").textContent = S.serverKey && !S.key
@@ -2309,10 +2769,37 @@ $("opt-holo").addEventListener("change", (e) => {
 
 $("opt-holo-tint").addEventListener("change", (e) => {
   S.holoTint = e.target.value;
-  if (S.holo) restyleScene();
+  if (S.compiled) setPalette(S.compiled, paletteFor(S.holoTint));
+  else if (S.holo) restyleScene();
   updatePerfNote();
-  toast(`Hologram tint: ${e.target.selectedOptions[0].textContent}`, "", 1800);
-  speech.say(`${e.target.selectedOptions[0].textContent} hologram`);
+  toast(`Palette: ${e.target.selectedOptions[0].textContent}`, "", 1800);
+  speech.say(`${e.target.selectedOptions[0].textContent} palette`);
+});
+
+$("explode-input")?.addEventListener("input", (e) => {
+  S.explodeTarget = clamp(Number(e.target.value) / 100, 0, 1);
+  syncExplode();
+});
+
+$("opt-slice")?.addEventListener("change", applySlice);
+
+$("slice-input")?.addEventListener("input", (e) => {
+  S.slice = clamp(Number(e.target.value) / 100, 0, 1);
+  syncSlice();
+});
+
+$("opt-telemetry")?.addEventListener("change", (e) => {
+  S.telemetry = e.target.checked;
+  setTelemetryVisible(S.compiled, S.telemetry);
+});
+
+$("btn-holo-demo")?.addEventListener("click", loadDemoHologram);
+$("btn-command")?.addEventListener("click", () => sendCommand());
+$("cmd-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    sendCommand();
+  }
 });
 
 $("opt-bloom").addEventListener("change", (e) => setBloom(e.target.checked, { announce: true }));
@@ -2548,6 +3035,8 @@ async function boot() {
     $("opt-holo-tint").value = S.holoTint;
     setHolo(true);
   }
+  if (q.has("demo")) loadDemoHologram();
+  applyQuality();
   updatePerfNote();
   requestAnimationFrame(animate);
   loadSketch();
@@ -2555,14 +3044,18 @@ async function boot() {
     window.__air3d = {
       S, buildModel, setTool, shapePoints, generate, backToDrawing, snapshot,
       setHolo, setBloom, startFeed, stopFeed, toggleRecord, feed, bloom, renderer,
+      loadHologram, loadDemoHologram, applyAction, sendCommand, setExplode, applySlice,
     };
   }
   try {
     const res = await fetch("/api/status");
     const data = await res.json();
     S.serverKey = !!data.server_key;
-    S.serverModel = data.model || "";
+    S.serverKeys = Number(data.server_keys) || 0;
+    S.serverModel = data.hologram?.models?.architect || data.model || "";
     applyKeyState();
+    // no keys at all: render the built-in Arc Core so hologram mode is never blank
+    if (S.holo && !S.serverKey && !S.key && !S.generated) loadDemoHologram();
   } catch (err) {
     /* offline status is not fatal */
   }

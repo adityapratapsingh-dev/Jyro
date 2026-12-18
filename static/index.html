@@ -148,8 +148,9 @@
     <span>Volumetric hologram</span>
   </label>
   <label class="field">
-    <span>Hologram tint</span>
+    <span>Palette preset</span>
     <select id="opt-holo-tint">
+      <option value="auto" selected>Auto (from VFX director)</option>
       <option value="cyan">Cyan</option>
       <option value="amber">Amber</option>
       <option value="emerald">Emerald</option>
@@ -158,6 +159,33 @@
   <label class="switch">
     <input type="checkbox" id="opt-bloom" checked />
     <span>Bloom glow</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-telemetry" checked />
+    <span>Telemetry labels</span>
+  </label>
+  <label class="field range">
+    <span>Explode view <b id="explode-val">0%</b></span>
+    <input id="explode-input" type="range" min="0" max="100" step="1" value="0" />
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-slice" />
+    <span>Cross-section slice</span>
+  </label>
+  <label class="field range">
+    <span>Slice depth <b id="slice-val">50%</b></span>
+    <input id="slice-input" type="range" min="0" max="100" step="1" value="50" />
+  </label>
+  <div class="row">
+    <button class="mini" id="btn-holo-demo">Load Arc Core demo</button>
+  </div>
+  <label class="field">
+    <span>Hologram command</span>
+    <div class="cmd-bar">
+      <input id="cmd-input" type="text" maxlength="160" placeholder="explode 60% · isolate the core · switch to amber" />
+      <button class="mini" id="btn-command">Run</button>
+    </div>
+    <small>Routed by /api/command. Works typed, or after voice transcription.</small>
   </label>
   <p class="note" id="perf-note">Render: standard · direct</p>
 

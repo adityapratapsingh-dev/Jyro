@@ -763,11 +763,15 @@ def parse_strokes(raw) -> list:
 
 
 def status_payload() -> dict:
+    from . import groq_pool, hologram
+
     override = (os.environ.get("GROQ_MODEL") or "").strip()
+    pool_keys = groq_pool.server_keys()
     return {
         "ok": True,
         "version": VERSION,
-        "server_key": bool(os.environ.get("GROQ_API_KEY")),
+        "server_key": bool(pool_keys or os.environ.get("GROQ_API_KEY")),
+        "server_keys": len(pool_keys),
         "model": override or MODEL,
         "preferred": MODEL_PREFERENCE[:4],
         "limits": {
@@ -776,6 +780,7 @@ def status_payload() -> dict:
             "prompt_chars": LIMITS["prompt_chars"],
             "requests_per_minute": LIMITS["requests_per_minute"],
         },
+        "hologram": hologram.status_payload(),
     }
 
 

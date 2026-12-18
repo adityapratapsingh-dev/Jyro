@@ -39,10 +39,9 @@ def base_headers(extra: dict | None = None) -> dict:
     return out
 
 
-def send_json(handler, code: int, payload: dict, extra: dict | None = None) -> None:
-    data = json.dumps(payload, separators=(",", ":")).encode()
+def send_bytes(handler, code: int, data: bytes, content_type: str, extra: dict | None = None) -> None:
     handler.send_response(code)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Type", content_type)
     handler.send_header("Content-Length", str(len(data)))
     handler.send_header("Cache-Control", "no-store")
     if getattr(handler, "close_connection", False):
@@ -52,6 +51,11 @@ def send_json(handler, code: int, payload: dict, extra: dict | None = None) -> N
     handler.end_headers()
     if getattr(handler, "command", "GET") != "HEAD":
         handler.wfile.write(data)
+
+
+def send_json(handler, code: int, payload: dict, extra: dict | None = None) -> None:
+    data = json.dumps(payload, separators=(",", ":")).encode()
+    send_bytes(handler, code, data, "application/json; charset=utf-8", extra)
 
 
 def client_id(handler) -> str:
