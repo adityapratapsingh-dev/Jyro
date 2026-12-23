@@ -32,7 +32,9 @@ the camera, 75 s for the hand model.
 ## Deploy on Vercel
 
 The repository ships everything Vercel needs — import it in the dashboard, pick any
-framework preset (none is required) and deploy. No build step, no dependencies.
+framework preset (none is required) and deploy. Vercel intentionally skips the
+local `npm run build` gate (`vercel.json` sets a no-op build); `package.json` exists
+only for local typechecking and tests.
 
 ```
 vercel.json         rewrites / -> static/index.html and every ES module
