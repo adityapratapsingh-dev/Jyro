@@ -797,3 +797,20 @@ body.generated #legend { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .mini.rec { animation: none; }
 }
+
+/* Stark telemetry controls: monochrome, no badges */
+#btn-audio[aria-pressed="false"] { opacity: 0.45; }
+#btn-mic.live {
+  border-color: rgba(127, 252, 255, 0.75);
+  color: var(--cyan);
+  box-shadow: 0 0 14px rgba(127, 252, 255, 0.28);
+  animation: mic-pulse 1.1s ease-in-out infinite;
+}
+@keyframes mic-pulse {
+  0%, 100% { box-shadow: 0 0 8px rgba(127, 252, 255, 0.18); }
+  50% { box-shadow: 0 0 18px rgba(127, 252, 255, 0.42); }
+}
+@media (max-width: 720px) {
+  #status { gap: 6px; }
+  #btn-mic, #btn-audio { width: 30px; height: 30px; border-radius: 9px; }
+}

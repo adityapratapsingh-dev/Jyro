@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": [
+    "static/tracking/precision-filter.js",
+    "static/patch-apply.js",
+    "static/scene/manip-math.js",
+    "static/ui/stark-hud.js",
+    "static/audio/hologram-synth.js",
+    "static/holo-utils.js",
+    "static/compositor.js"
+  ]
+}

@@ -67,6 +67,12 @@
   <span class="chip" id="chip-hand"><i></i>hand</span>
   <span class="chip" id="chip-gest">palm</span>
   <span class="chip" id="chip-fps"><b>0</b> fps</span>
+  <button class="icon-btn" id="btn-mic" title="Voice edit (V)" aria-label="Voice edit" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3Z"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/><path d="M8.5 21h7"/></svg>
+  </button>
+  <button class="icon-btn" id="btn-audio" title="Hologram audio" aria-label="Hologram audio" aria-pressed="true">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4Z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/><path d="M19 6a8 8 0 0 1 0 12"/></svg>
+  </button>
   <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.1 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09A1.7 1.7 0 0 0 20.96 10H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
   </button>
@@ -176,8 +182,29 @@
     <span>Slice depth <b id="slice-val">50%</b></span>
     <input id="slice-input" type="range" min="0" max="100" step="1" value="50" />
   </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-stark" checked />
+    <span>Stark hand CAD (bimanual part isolation)</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-audio" checked />
+    <span>Hologram audio feedback</span>
+  </label>
+  <label class="field">
+    <span>Hand inference rate</span>
+    <select id="opt-hand-hz" aria-label="Hand inference rate">
+      <option value="24">24 Hz</option>
+      <option value="27">27 Hz</option>
+      <option value="30" selected>30 Hz</option>
+    </select>
+    <small>Inference is capped; poses interpolate at 60 fps.</small>
+  </label>
   <div class="row">
     <button class="mini" id="btn-holo-demo">Load Arc Core demo</button>
+  </div>
+  <div class="row">
+    <button class="mini" id="btn-voice-patch">Voice edit (V)</button>
+    <button class="mini ghost" id="btn-undo-patch">Undo patch (Z)</button>
   </div>
   <label class="field">
     <span>Hologram command</span>
@@ -230,7 +257,10 @@
   <div><span class="gest">thumb+ring</span> smart shapes on/off</div>
   <div><span class="gest">thumb+pinky</span> cycle material</div>
   <div><span class="gest">point</span> aim at the side buttons to undo or clear</div>
-  <div><span class="gest">keys</span> 1-8 tools · C clear · Z undo · Y redo · G generate · P photo</div>
+  <div><span class="gest">stark</span> right point hovers · right pinch pulls a part · double-pinch reassembles</div>
+  <div><span class="gest">clutch</span> left pinch = precision · left two-finger drag = explode / slice</div>
+  <div><span class="gest">speak</span> V or the mic button: “make this core amber”</div>
+  <div><span class="gest">keys</span> 1-8 tools · C clear · Z undo · Y redo · G generate · P photo · V voice edit · R reassemble</div>
 </div>
 
 <nav id="quickbar" hidden aria-label="Sketch actions">

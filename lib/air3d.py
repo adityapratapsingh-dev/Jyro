@@ -763,7 +763,7 @@ def parse_strokes(raw) -> list:
 
 
 def status_payload() -> dict:
-    from . import groq_pool, hologram
+    from . import groq_pool, hologram, patch
 
     override = (os.environ.get("GROQ_MODEL") or "").strip()
     pool_keys = groq_pool.server_keys()
@@ -781,6 +781,7 @@ def status_payload() -> dict:
             "requests_per_minute": LIMITS["requests_per_minute"],
         },
         "hologram": hologram.status_payload(),
+        "patch": patch.status_payload(),
     }
 
 

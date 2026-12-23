@@ -36,6 +36,30 @@
     {
       "source": "/compiler.js",
       "destination": "/static/compiler.js"
+    },
+    {
+      "source": "/patch-apply.js",
+      "destination": "/static/patch-apply.js"
+    },
+    {
+      "source": "/tracking/precision-filter.js",
+      "destination": "/static/tracking/precision-filter.js"
+    },
+    {
+      "source": "/scene/manip-math.js",
+      "destination": "/static/scene/manip-math.js"
+    },
+    {
+      "source": "/scene/stark-manipulator.js",
+      "destination": "/static/scene/stark-manipulator.js"
+    },
+    {
+      "source": "/ui/stark-hud.js",
+      "destination": "/static/ui/stark-hud.js"
+    },
+    {
+      "source": "/audio/hologram-synth.js",
+      "destination": "/static/audio/hologram-synth.js"
     }
   ],
   "headers": [
@@ -60,7 +84,16 @@
         },
         {
           "key": "Permissions-Policy",
-          "value": "camera=(self), microphone=(), geolocation=(), payment=()"
+          "value": "camera=(self), microphone=(self), geolocation=(), payment=()"
+        }
+      ]
+    },
+    {
+      "source": "/(patch-apply.js|tracking/precision-filter.js|scene/manip-math.js|scene/stark-manipulator.js|ui/stark-hud.js|audio/hologram-synth.js)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
         }
       ]
     },

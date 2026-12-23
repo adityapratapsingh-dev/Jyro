@@ -39,13 +39,21 @@ vercel.json         rewrites / -> static/index.html and every ES module
 api/generate.py     POST /api/generate   (legacy stroke -> scene spec)
 api/hologram.py     POST /api/hologram   (parallel architect + VFX agents)
 api/command.py      POST /api/command    (short command -> action JSON)
+api/patch-hologram.py POST /api/patch-hologram (point + speak -> strict JSON patch ops)
 api/voice.py        POST /api/voice      (guarded TTS / Whisper proxy)
 api/status.py       GET  /api/status
 lib/air3d.py        scene schema, local revolve, Groq call (shared)
 lib/groq_pool.py    multi-key pool: round-robin, 429 cooldown, failover
 lib/hologram.py     blueprint/VFX/command schemas, agents, local Arc Core
+lib/patch.py        validated patch ops + local point-and-speak parser
 static/compiler.js  deterministic JSON -> Three.js compiler (no eval)
 static/hologram.js  volumetric shader + hand uniforms + slice
+static/tracking/precision-filter.js  One Euro filter, palm-normalised gestures
+static/scene/stark-manipulator.js    bimanual grab / clutch / explode scrub
+static/ui/stark-hud.js               vector telemetry, callouts, radial menu
+static/audio/hologram-synth.js       procedural Web Audio feedback
+static/patch-apply.js                client patch apply + bounded undo history
+tools/verify-build.mjs               module graph / rewrite / syntax build gate
 serve.py            the same routes for local development
 ```
 
@@ -77,9 +85,19 @@ Optional environment variables:
 | `HOLOGRAM_RATE_PER_MINUTE` | `12`                                       | hologram generations per client per minute    |
 | `COMMAND_RATE_PER_MINUTE`  | `60`                                       | commands per client per minute                |
 | `VOICE_RATE_PER_MINUTE`    | `20`                                       | voice calls per client per minute             |
+| `PATCH_RATE_PER_MINUTE`    | `30`                                       | point-and-speak patches per client per minute |
 
 ```bash
 GROQ_API_KEYS=gsk_1,gsk_2,gsk_3 python3 serve.py
+```
+
+Verification (Node 20+):
+
+```bash
+npm install
+npm run build      # tsc over the pure modules + module-graph/rewrite gate
+npm test           # Node unit tests: filters, gestures, patches, HUD, audio
+python3 -m unittest discover -s tests   # Python schema/endpoint suites
 ```
 
 The pool rotates round-robin and parks a key for the `Retry-After` window (20 s
@@ -166,6 +184,42 @@ finger is reaching out to meet the thumb, so a peace sign is never mistaken for 
 change. The HUD draws one dot per fingertip — bright when the finger is extended — plus
 the current gesture in the top bar.
 
+### Stark Lab precision mode
+
+The hologram view doubles as a surgical CAD surface. It stays out of the way until a
+hologram is on screen and a hand is visible.
+
+- **Right index ray** — point at a part to draw a thin cyan beam; the raycast selects
+  one compiled sub-mesh, boosts only its rim/emissive uniform, and opens a vector
+  callout with its name, id, local XYZ and dimensions.
+- **Pinch to extract** — pinch while hovering to lock that part and pull it out of the
+  assembly. Move, rotate and inspect it in 3D. A double pinch (or `R`) springs parts
+  home with a damped return.
+- **Left-hand clutch** — hold a left pinch to drop sensitivity to 0.15×, snap rotation
+  to 15° and translation to a 0.1-unit grid. A precision reticle and X/Y/Z ring appear
+  around the active part.
+- **Left two-finger lock** — drag vertically or horizontally to scrub explode and slice
+  with live numeric readouts.
+- **Wrist radial menu** — hold the left open palm steady for 400 ms; choose Isolate,
+  Explode, Slice or Voice Edit with the right index.
+- **Point + speak** — press `V`, the mic button, or Voice Edit and say “make the core
+  amber and bigger”. The selected/hovered `partId` and a compact scene summary go to
+  `/api/patch-hologram`, which returns validated `update_node`, `add_node`,
+  `remove_node`, `set_material` and `transform` operations. Patches rebuild only the
+  affected scene graph, play a scanline materialise, and push an inverse onto a
+  10-entry undo stack (`Z` or the panel button).
+- **Procedural audio** — hover clicks, pinch pulses and explode/reassemble noise sweeps
+  are synthesised with Web Audio (no files, muted until a gesture, toggle in the HUD).
+
+Telemetry in the top-right shows tracking confidence, active mode (`ORBIT`, `ISOLATE`,
+`PRECISION`, `EXPLODE`), FPS and live XYZ/degree readouts. The 2D layer is composited
+into the captured feed, so `canvas.captureStream()` and the WebM recorder keep the
+gizmos, callouts and telemetry.
+
+Tracking runs inference at 24–30 Hz (selectable) and interpolates the filtered 21
+landmarks at 60 fps. Palm-scale normalisation keeps pinch thresholds stable as you move
+closer or farther from the webcam.
+
 ### Smart shapes
 
 With **Smart shapes** on (default), a freehand stroke is fitted when you lift the pen:
@@ -181,8 +235,9 @@ want the raw gesture.
 - **Voice commands** listens for "generate", "clear", "undo", "back to drawing",
   "spin" and "stop" (Chrome/Edge; needs microphone permission).
 
-Keyboard: `1`-`8` tools · `C` clear · `Z` undo · `Y` redo · `G` generate · `P` snapshot ·
-`T` next tool · `M` voice · `Esc` close panels. The last sketch is restored on reload.
+Keyboard: `1`-`8` tools · `C` clear · `Z` undo (patch undo in a hologram) · `Y` redo ·
+`G` generate · `P` snapshot · `T` next tool · `M` voice · `V` voice edit · `R` reassemble
+extracted parts · `Esc` close panels. The last sketch is restored on reload.
 
 No camera? **Draw with mouse** works everywhere (the depth slider supplies the z axis),
 and **Demo sketch** loads a sample drawing instantly.
