@@ -3,7 +3,10 @@
    materials are all whitelisted here and clamped before a mesh is built. */
 
 import * as THREE from "three";
-import { createHologramMaterial, applyVfx, isHologramMaterial } from "./hologram.js";
+import {
+  createHologramMaterial, applyVfx, isHologramMaterial, setHologramHover, setHologramFlash,
+} from "./hologram.js";
+import { MATERIALS } from "./patch-apply.js";
 
 export const MAX_PARTS = 48;
 export const MAX_TELEMETRY = 8;
@@ -44,6 +47,17 @@ const PARAMS = {
 };
 
 const BOUND = 12;
+
+/* Per-part material accents. The hologram stays a light field; the tint shifts
+   its rim so a patched node reads as a different alloy. */
+export const MATERIAL_TINTS = {
+  cyan: "#00f0ff",
+  ice: "#d8fbff",
+  amber: "#ffb347",
+  emerald: "#39ff9e",
+  magenta: "#ff5ed2",
+  white: "#f2fbff",
+};
 
 export const clampNum = (value, fallback, lo, hi) => {
   const n = Number(value);
@@ -129,6 +143,9 @@ export function validateBlueprint(raw) {
       role,
       animation: cleanAnimation(item.animation),
       telemetry: item.telemetry ? String(item.telemetry).slice(0, 48) : null,
+      material: MATERIALS.includes(String(item.material).toLowerCase())
+        ? String(item.material).toLowerCase()
+        : null,
     });
   }
   if (!parts.length) throw new Error("blueprint has no supported parts");
@@ -311,13 +328,18 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
   for (const part of clean.parts) {
     const geometry = buildGeometry(part);
     if (!geometry) continue;
+    const tint = part.material ? MATERIAL_TINTS[part.material] : null;
     const material = createHologramMaterial({
       preset, vfx: style, opacity: part.role === "hud" ? 0.8 : 0.95,
+      tint, tintMix: 0.72,
     });
     material.uniforms.uOpacity.value = part.role === "hud" ? 0.8 : 0.95;
     const mesh = new THREE.Mesh(geometry, material);
     mesh.name = part.id;
     mesh.frustumCulled = true;
+    mesh.userData.partId = part.id;
+    mesh.userData.role = part.role;
+    mesh.userData.partName = part.name;
 
     const edgeMaterial = new THREE.LineBasicMaterial({
       color: new THREE.Color(style.palette.accent),
@@ -344,6 +366,7 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
       role: part.role,
       geometryType: part.geometry.type,
       telemetry: part.telemetry,
+      material: part.material,
       animation: part.animation,
       basePosition: new THREE.Vector3().fromArray(part.position),
       explodeVector: new THREE.Vector3().fromArray(part.explodeVector),
@@ -397,6 +420,7 @@ export function setExplode(parts, amount) {
   const value = clampNum(amount, 0, 0, 1);
   for (const part of parts) {
     const data = part.holder.userData;
+    if (data.manipulated) continue;
     data.explodeAmount = value;
     part.holder.position.copy(data.basePosition).addScaledVector(data.explodeVector, value);
   }
@@ -405,6 +429,7 @@ export function setExplode(parts, amount) {
 export function animateParts(parts, dt, elapsed) {
   for (const part of parts) {
     const data = part.holder.userData;
+    if (data.manipulated) continue;
     const animation = data.animation;
     if (!animation) continue;
     const speed = animation.speed ?? 1;
@@ -457,6 +482,57 @@ export function isolatePart(compiled, targetId) {
       else holder.opacity = value;
     }
   };
+}
+
+export function findPart(compiled, nodeId) {
+  if (!compiled || !nodeId) return null;
+  return compiled.parts.find((part) => part.id === nodeId) || null;
+}
+
+export function setPartHover(compiled, nodeId, amount = 1) {
+  for (const part of compiled?.parts || []) {
+    setHologramHover(part.material, part.id === nodeId ? amount : 0);
+  }
+}
+
+/* Scanline materialise on the nodes a JSON patch touched. One entry per part,
+   driven from the frame loop without allocating. */
+export function materializeParts(compiled, ids, now, duration = 720) {
+  if (!compiled) return;
+  if (!compiled.materializing) compiled.materializing = [];
+  const wanted = new Set(ids || []);
+  for (const part of compiled.parts) {
+    if (!wanted.has(part.id)) continue;
+    const box = new THREE.Box3().setFromObject(part.mesh);
+    compiled.materializing = compiled.materializing.filter((entry) => entry.material !== part.material);
+    compiled.materializing.push({
+      material: part.material,
+      y0: box.min.y - 0.2,
+      y1: box.max.y + 0.2,
+      start: now,
+      duration,
+    });
+  }
+}
+
+export function animateMaterialize(compiled, now) {
+  const entries = compiled?.materializing;
+  if (!entries || !entries.length) return;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    const t = clampNum((now - entry.start) / entry.duration, 0, 0, 1);
+    const y = entry.y0 + (entry.y1 - entry.y0) * t;
+    setHologramFlash(entry.material, 1 - t * 0.85, y);
+    if (t >= 1) {
+      setHologramFlash(entry.material, 0, y);
+      entries.splice(i, 1);
+    }
+  }
+}
+
+export function clearMaterialize(compiled) {
+  for (const entry of compiled?.materializing || []) setHologramFlash(entry.material, 0, 0);
+  if (compiled) compiled.materializing = [];
 }
 
 export function setPalette(compiled, palette, preset) {

@@ -2,7 +2,7 @@
    The result is exposed as a MediaStream so it can be previewed, recorded or
    captured by OBS as a virtual camera. */
 
-export function createCompositor({ video, glCanvas }) {
+export function createCompositor({ video, glCanvas, hudCanvas = null }) {
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d", { alpha: false });
   let width = 0;
@@ -42,6 +42,11 @@ export function createCompositor({ video, glCanvas }) {
     // still readable here right after renderer.render()
     if (glCanvas && glCanvas.width > 0) {
       ctx.drawImage(glCanvas, 0, 0, width, height);
+    }
+    // The 2D overlay carries the skeleton, callouts, radial menu and telemetry;
+    // compositing it here is what keeps the recorded feed identical to screen.
+    if (hudCanvas && hudCanvas.width > 0) {
+      ctx.drawImage(hudCanvas, 0, 0, width, height);
     }
   }
 

@@ -10,7 +10,15 @@ import { createCompositor } from "./compositor.js";
 import {
   compileBlueprint, DEMO_BLUEPRINT, DEFAULT_VFX, setExplode, animateParts,
   animateRings, setTelemetryVisible, isolatePart, setPalette, partIds,
+  materializeParts, animateMaterialize, clearMaterialize, findPart,
 } from "./compiler.js";
+import {
+  createLandmarkFilter, createPoseInterpolator, GestureStateMachine, GESTURES,
+} from "./tracking/precision-filter.js";
+import { StarkManipulator } from "./scene/stark-manipulator.js";
+import { StarkHUD, formatXyz } from "./ui/stark-hud.js";
+import { HologramSynth } from "./audio/hologram-synth.js";
+import { applyPatchOps, PatchHistory, PatchError } from "./patch-apply.js";
 import {
   presetFor, fitToHeight, nextQuality, pickRecorderMime, formatDuration, fileNameFor,
   normalizeApiKey,
@@ -108,6 +116,24 @@ const S = {
   zoomTarget: null,
   dust: null,
   serverModel: "",
+  handHz: 30,
+  lastDetectAt: 0,
+  handKeys: [],
+  trackConfidence: 0,
+  stark: {
+    on: true,
+    hud: new StarkHUD(),
+    synth: new HologramSynth(),
+    manipulator: null,
+    history: new PatchHistory(10),
+    hovered: null,
+    selected: null,
+    callout: null,
+    mode: "ORBIT",
+    lastHudAt: 0,
+    voiceEdit: false,
+    busy: false,
+  },
 };
 
 /* ---------------------------------------------------------------- three */
@@ -118,7 +144,7 @@ const renderer = new THREE.WebGLRenderer({
   alpha: true,
   preserveDrawingBuffer: true, // snapshots read the canvas after the frame
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
 renderer.setClearAlpha(0);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
@@ -249,16 +275,38 @@ const damp = (current, target, rate, dt) => current + (target - current) * (1 - 
 const _ray = new THREE.Raycaster();
 const _plane = new THREE.Plane();
 const _hit = new THREE.Vector3();
+const _normal = new THREE.Vector3();
+const _anchor = new THREE.Vector3();
+const _ndc = new THREE.Vector2();
+const _spherical = new THREE.Spherical();
+const _offset = new THREE.Vector3();
+const _orbitPos = new THREE.Vector3();
+const _tipPool = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+const _tips = [null, null, null, null];
 
 // Screen point -> world point on a plane that always faces the camera, so
-// drawing keeps working after the view has been orbited by hand.
+// drawing keeps working after the view has been orbited by hand. Returns a
+// shared vector; callers copy it if they keep it.
 function normToWorld(nx, ny, z) {
-  const normal = camera.getWorldDirection(new THREE.Vector3());
-  const anchor = camera.position.clone().addScaledVector(normal, CAM_DIST + z);
-  _plane.setFromNormalAndCoplanarPoint(normal, anchor);
-  _ray.setFromCamera(new THREE.Vector2(nx * 2 - 1, -(ny * 2 - 1)), camera);
-  return _ray.ray.intersectPlane(_plane, _hit)?.clone() || new THREE.Vector3();
+  camera.getWorldDirection(_normal);
+  _anchor.copy(camera.position).addScaledVector(_normal, CAM_DIST + z);
+  _plane.setFromNormalAndCoplanarPoint(_normal, _anchor);
+  _ndc.set(nx * 2 - 1, -(ny * 2 - 1));
+  _ray.setFromCamera(_ndc, camera);
+  return _ray.ray.intersectPlane(_plane, _hit) || _hit.set(0, 0, 0);
 }
+
+S.stark.manipulator = new StarkManipulator({
+  camera,
+  canvas: glCanvas,
+  callbacks: {
+    onHover: starkHover,
+    onGrab: starkGrab,
+    onRelease: starkRelease,
+    onReassemble: starkReassemble,
+    onScrub: starkScrub,
+  },
+});
 
 function videoRect() {
   const cw = glCanvas.clientWidth;
@@ -998,19 +1046,83 @@ async function initHands(onProgress) {
   }
 }
 
+/* One filter / state machine / pose interpolator per handedness label, so a
+   hand keeps its identity when MediaPipe reorders the array. */
+const handTrackers = new Map();
+
+function trackerFor(label) {
+  let tracker = handTrackers.get(label);
+  if (!tracker) {
+    tracker = {
+      filter: createLandmarkFilter(),
+      machine: new GestureStateMachine(),
+      interpolator: createPoseInterpolator({ maxExtrapolationMs: 55 }),
+      lastSeen: 0,
+      seeded: false,
+    };
+    handTrackers.set(label, tracker);
+  }
+  return tracker;
+}
+
+function pruneTrackers(now) {
+  for (const [label, tracker] of handTrackers) {
+    if (now - tracker.lastSeen > 600) handTrackers.delete(label);
+  }
+}
+
 function trackHands() {
   if (!handLandmarker || video.readyState < 2) return;
   if (video.currentTime === lastVideoTime) return;
-  lastVideoTime = video.currentTime;
+  const now = performance.now();
+  // Inference is capped at 24-30 Hz; the render loop fills the gaps at 60 fps.
+  if (now - S.lastDetectAt < 1000 / Math.max(12, S.handHz)) return;
   try {
-    const res = handLandmarker.detectForVideo(video, performance.now());
-    S.hands = (res?.landmarks || []).slice(0, 2);
-    if (S.hands.length) {
-      S.hand = S.hands[0];
-      S.handSeen = performance.now();
-    } else if (performance.now() - S.handSeen > 350) {
+    const res = handLandmarker.detectForVideo(video, now);
+    if (video.currentTime === lastVideoTime) return;
+    lastVideoTime = video.currentTime;
+    S.lastDetectAt = now;
+    const landmarks = res?.landmarks || [];
+    const handedness = res?.handedness || [];
+    const byLabel = new Map();
+    let confidence = 0;
+    landmarks.slice(0, 2).forEach((lm, i) => {
+      const label = handedness[i]?.[0]?.categoryName || `hand-${i}`;
+      const score = Number(handedness[i]?.[0]?.score) || 0.65;
+      confidence = Math.max(confidence, score);
+      let key = label;
+      let suffix = 2;
+      while (byLabel.has(key)) key = `${label}-${suffix++}`;
+      byLabel.set(key, lm);
+    });
+    S.trackConfidence = confidence;
+    if (byLabel.size) {
+      S.lastDetectAt = now;
+      const hands = [];
+      const keys = [];
+      for (const [key, lm] of byLabel) {
+        const tracker = trackerFor(key);
+        if (!tracker.seeded) {
+          tracker.filter.reset(lm);
+          tracker.seeded = true;
+        }
+        const pose = tracker.filter.filter(lm, now);
+        tracker.interpolator.push(pose, now);
+        tracker.lastSeen = now;
+        hands.push(pose);
+        keys.push(key);
+      }
+      S.hands = hands;
+      S.handKeys = keys;
+      S.hand = hands[0];
+      S.handSeen = now;
+      pruneTrackers(now);
+    } else if (now - S.handSeen > 350) {
       S.hand = null;
       S.hands = [];
+      S.handKeys = [];
+      S.trackConfidence = 0;
+      pruneTrackers(now);
       if (S.drawing) endStroke();
     }
   } catch (err) {
@@ -1020,7 +1132,7 @@ function trackHands() {
 
 const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
-function landmarkToWorld(lm, distance = CAM_DIST) {
+function landmarkToWorld(lm, distance = CAM_DIST, target = _hit) {
   const r = videoRect();
   const px = r.x + (1 - lm.x) * r.w;
   const py = r.y + lm.y * r.h;
@@ -1029,11 +1141,12 @@ function landmarkToWorld(lm, distance = CAM_DIST) {
   let z = -(lm.z || 0) * DEPTH_GAIN;
   if (Math.abs(z) < 0.12) z = 0;
   z = clamp(z, -2.6, 2.6);
-  const normal = camera.getWorldDirection(new THREE.Vector3());
-  const anchor = camera.position.clone().addScaledVector(normal, distance + z);
-  _plane.setFromNormalAndCoplanarPoint(normal, anchor);
-  _ray.setFromCamera(new THREE.Vector2(nx * 2 - 1, -(ny * 2 - 1)), camera);
-  return _ray.ray.intersectPlane(_plane, _hit)?.clone() || new THREE.Vector3();
+  camera.getWorldDirection(_normal);
+  _anchor.copy(camera.position).addScaledVector(_normal, distance + z);
+  _plane.setFromNormalAndCoplanarPoint(_normal, _anchor);
+  _ndc.set(nx * 2 - 1, -(ny * 2 - 1));
+  _ray.setFromCamera(_ndc, camera);
+  return _ray.ray.intersectPlane(_plane, target) || target.set(0, 0, 0);
 }
 
 const HOLD_MS = 1100;
@@ -1045,6 +1158,7 @@ const FINGERS = [
   { key: "ring", tip: 16, pip: 14, color: "#c9a7ff" },
   { key: "pinky", tip: 20, pip: 18, color: "#ff4ecd" },
 ];
+const FINGER_TIPS = new Set(FINGERS.map((finger) => finger.tip));
 
 const GESTURE_LABEL = {
   "pinch-index": "pinch · draw",
@@ -1058,27 +1172,41 @@ const GESTURE_LABEL = {
   none: "",
 };
 
+const PINCH_FINGERS = FINGERS.slice(1);
+const PINCH_KEYS = ["index", "middle", "ring", "pinky"];
+const readCache = [];
+const readsPool = [];
+const NOOP = () => {};
+const palmPrev = { x: 0, y: 0 };
+
 // Reads all 21 landmarks into something the rest of the app can act on:
 // which fingers are extended, how far the thumb is from each fingertip, and
-// which fingertip the thumb is actually touching.
-function readHand(lm) {
+// which fingertip the thumb is actually touching. The result object is reused
+// so the 60 fps path does not allocate.
+function readHand(lm, out) {
+  const read = out || {};
+  const extended = read.extended || (read.extended = [false, false, false, false, false]);
+  const pinch = read.pinch || (read.pinch = { index: 9, middle: 9, ring: 9, pinky: 9 });
   const palm = Math.max(dist2(lm[0], lm[9]), 0.02);
-  const extended = FINGERS.map((f) =>
-    f.key === "thumb"
+  for (let i = 0; i < FINGERS.length; i += 1) {
+    const f = FINGERS[i];
+    extended[i] = f.key === "thumb"
       ? dist2(lm[4], lm[5]) / palm > 0.85
-      : dist2(lm[f.tip], lm[0]) > dist2(lm[f.pip], lm[0]) * 1.12
-  );
-
-  const pinch = {};
-  for (const f of FINGERS.slice(1)) pinch[f.key] = dist2(lm[f.tip], lm[4]) / palm;
+      : dist2(lm[f.tip], lm[0]) > dist2(lm[f.pip], lm[0]) * 1.12;
+  }
+  for (let i = 0; i < PINCH_FINGERS.length; i += 1) {
+    const f = PINCH_FINGERS[i];
+    pinch[f.key] = dist2(lm[f.tip], lm[4]) / palm;
+  }
 
   let closest = "index";
   for (const key of ["middle", "ring", "pinky"]) {
     if (pinch[key] < pinch[closest]) closest = key;
   }
-  const runnerUp = ["index", "middle", "ring", "pinky"]
-    .filter((key) => key !== closest)
-    .reduce((min, key) => Math.min(min, pinch[key]), 9);
+  let runnerUp = 9;
+  for (const key of PINCH_KEYS) {
+    if (key !== closest) runnerUp = Math.min(runnerUp, pinch[key]);
+  }
   const FINGER_AT = { index: 1, middle: 2, ring: 3, pinky: 4 };
   // the thumb must clearly favour one finger, and the target finger has to reach
   // out to meet it — a curled finger resting against the thumb is a peace sign,
@@ -1088,7 +1216,8 @@ function readHand(lm) {
     runnerUp > pinch[closest] * 1.3 &&
     (closest === "index" || extended[FINGER_AT[closest]]);
 
-  const held = extended.filter(Boolean).length;
+  let held = 0;
+  for (let i = 0; i < extended.length; i += 1) if (extended[i]) held += 1;
   let gesture = "none";
   // a closed fist rests the thumb against the index, so it must win over "pinch"
   if (held === 0) gesture = "fist";
@@ -1097,7 +1226,13 @@ function readHand(lm) {
   else if (extended[1] && !extended[2] && !extended[3] && !extended[4]) gesture = "point";
   else if (held >= 4) gesture = "palm";
 
-  return { lm, palm, extended, held, pinch, closest, gesture, pinching };
+  read.lm = lm;
+  read.palm = palm;
+  read.held = held;
+  read.closest = closest;
+  read.gesture = gesture;
+  read.pinching = pinching;
+  return read;
 }
 
 function tickHold(kind, onFire) {
@@ -1231,7 +1366,7 @@ function updateQuickDwell(read) {
 /* --------------------------------------------------------- camera by hand */
 
 function cameraSpherical() {
-  return new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+  return _spherical.setFromVector3(_offset.copy(camera.position).sub(controls.target));
 }
 
 function orbitCamera(dx, dy) {
@@ -1239,15 +1374,15 @@ function orbitCamera(dx, dy) {
   sph.theta -= dx * 5.2;
   sph.phi = clamp(sph.phi - dy * 4.2, 0.18, Math.PI - 0.18);
   sph.radius = clamp(sph.radius, controls.minDistance, controls.maxDistance);
-  camera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(sph));
+  camera.position.copy(controls.target).add(_orbitPos.setFromSpherical(sph));
   camera.lookAt(controls.target);
 }
 
 function zoomCamera(radius) {
-  const offset = camera.position.clone().sub(controls.target);
-  const len = offset.length() || 1;
+  _offset.copy(camera.position).sub(controls.target);
+  const len = _offset.length() || 1;
   const want = clamp(radius, controls.minDistance, controls.maxDistance);
-  camera.position.copy(controls.target).add(offset.multiplyScalar(want / len));
+  camera.position.copy(controls.target).add(_offset.multiplyScalar(want / len));
   camera.lookAt(controls.target);
 }
 
@@ -1258,18 +1393,26 @@ function processHand() {
     S.gesture = "none";
     S.handModel = false;
     S.read = null;
-    S.reads = [];
+    readsPool.length = 0;
+    S.reads = readsPool;
     S.zoomRef = 0;
     S.orbitPrev = null;
     clearDwell();
-    tickHold("", () => {});
+    tickHold("", NOOP);
     updateGestureChip();
     return;
   }
 
-  const reads = hands.map(readHand);
-  S.reads = reads;
-  const drawing = reads.findIndex((r) => r.gesture === "pinch-index");
+  readsPool.length = hands.length;
+  for (let i = 0; i < hands.length; i += 1) {
+    readCache[i] = readCache[i] || {};
+    readsPool[i] = readHand(hands[i], readCache[i]);
+  }
+  S.reads = readsPool;
+  let drawing = -1;
+  for (let i = 0; i < reads.length; i += 1) {
+    if (reads[i].gesture === "pinch-index") { drawing = i; break; }
+  }
   const active = reads[drawing >= 0 ? drawing : 0];
   S.hand = active.lm;
   S.read = active;
@@ -1277,10 +1420,16 @@ function processHand() {
   updateGestureChip();
 
   const lm = active.lm;
-  const palmNow = { x: lm[9].x, y: lm[9].y };
+  palmPrev.x = lm[9].x;
+  palmPrev.y = lm[9].y;
 
   // two open hands: the spread between them is the zoom ring
-  const bothFree = hands.length === 2 && reads.every((r) => r.gesture !== "pinch-index");
+  let bothFree = hands.length === 2;
+  if (bothFree) {
+    for (let i = 0; i < reads.length; i += 1) {
+      if (reads[i].gesture === "pinch-index") { bothFree = false; break; }
+    }
+  }
   if (bothFree) {
     const spread = dist2(hands[0][0], hands[1][0]);
     if (!S.zoomRef) {
@@ -1302,8 +1451,10 @@ function processHand() {
 
   // peace: palm movement orbits the camera
   if (active.gesture === "peace") {
-    if (S.orbitPrev) orbitCamera(palmNow.x - S.orbitPrev.x, palmNow.y - S.orbitPrev.y);
-    S.orbitPrev = palmNow;
+    if (S.orbitPrev) orbitCamera(palmPrev.x - S.orbitPrev.x, palmPrev.y - S.orbitPrev.y);
+    if (!S.orbitPrev) S.orbitPrev = { x: 0, y: 0 };
+    S.orbitPrev.x = palmPrev.x;
+    S.orbitPrev.y = palmPrev.y;
   } else {
     S.orbitPrev = null;
   }
@@ -1311,15 +1462,20 @@ function processHand() {
   updateQuickDwell(active);
 
   if (S.generated) {
-    if (!S.handModel) {
-      S.handModel = true;
-      S.modelYawBase = modelGroup.rotation.y;
+    if (starkActive()) {
+      // the manipulator owns part-level transforms; do not also steer the model
+      S.handModel = false;
+    } else {
+      if (!S.handModel) {
+        S.handModel = true;
+        S.modelYawBase = modelGroup.rotation.y;
+      }
+      if (active.gesture !== "peace" && !S.dwell) {
+        S.modelYaw = (1 - lm[8].x - 0.5) * 2.6;
+        S.modelPitch = clamp((lm[8].y - 0.5) * 1.1, -0.55, 0.55);
+      }
     }
-    if (active.gesture !== "peace" && !S.dwell) {
-      S.modelYaw = (1 - lm[8].x - 0.5) * 2.6;
-      S.modelPitch = clamp((lm[8].y - 0.5) * 1.1, -0.55, 0.55);
-    }
-    tickHold("", () => {});
+    tickHold("", NOOP);
     return;
   }
 
@@ -1337,13 +1493,13 @@ function processHand() {
   const penDown = active.held > 0 && indexPinch < (S.drawing ? 0.72 : 0.5);
 
   if (penDown && !S.drawing) {
-    tickHold("", () => {});
+    tickHold("", NOOP);
     startStroke(S.smooth.clone());
   } else if (!penDown && S.drawing) {
-    tickHold("", () => {});
+    tickHold("", NOOP);
     endStroke();
   } else if (penDown) {
-    tickHold("", () => {});
+    tickHold("", NOOP);
     addStrokePoint(S.smooth);
   } else if (canHold && active.gesture === "pinch-middle") {
     tickHold("tool", () => cycleTool(1));
@@ -1352,7 +1508,229 @@ function processHand() {
   } else if (canHold && active.gesture === "pinch-pinky") {
     tickHold("finish", () => cycleFinish());
   } else {
-    tickHold("", () => {});
+    tickHold("", NOOP);
+  }
+}
+
+/* ------------------------------------------------------ stark manipulation */
+
+const starkInput = {
+  right: null, left: null, explode: 0, slice: 0,
+};
+const radialInput = {
+  wrist: { x: 0, y: 0 }, leftGesture: "", index: { x: 0, y: 0 }, indexGesture: "", now: 0,
+};
+const telemetryInput = { confidence: 0, mode: "ORBIT", fps: 0 };
+const starkRight = {
+  present: false, lm: null, gesture: "", label: "", screenX: 0, screenY: 0, wristX: 0, wristY: 0,
+};
+const starkLeft = {
+  present: false, lm: null, gesture: "", label: "", screenX: 0, screenY: 0, wristX: 0, wristY: 0,
+};
+
+const formatDims = (d) =>
+  `${(d?.[0] || 0).toFixed(2)} × ${(d?.[1] || 0).toFixed(2)} × ${(d?.[2] || 0).toFixed(2)}`;
+
+function starkActive() {
+  return !!(S.stark.on && S.holo && S.generated && S.compiled && S.mode === "hand");
+}
+
+function fillStarkHand(target, key, now) {
+  const tracker = handTrackers.get(key);
+  if (!tracker) return false;
+  const pose = tracker.interpolator.sample(now) || tracker.filter.pose;
+  target.present = true;
+  target.lm = pose;
+  target.label = key;
+  target.gesture = tracker.machine.update(pose);
+  const r = videoRect();
+  target.screenX = r.x + (1 - pose[8].x) * r.w;
+  target.screenY = r.y + pose[8].y * r.h;
+  target.wristX = r.x + (1 - pose[0].x) * r.w;
+  target.wristY = r.y + pose[0].y * r.h;
+  return true;
+}
+
+/* Left hand is the clutch when both are visible. With one hand, that hand is
+   the primary manipulator and the modifier simply reports absent. */
+function sampleStarkHands(now) {
+  const keys = S.handKeys || [];
+  starkRight.present = false;
+  starkLeft.present = false;
+  if (!keys.length) return;
+  let rightKey = keys[0];
+  let leftKey = null;
+  for (let i = 0; i < keys.length; i += 1) {
+    if (/right/i.test(keys[i])) { rightKey = keys[i]; break; }
+  }
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === rightKey) continue;
+    if (!leftKey || /left/i.test(key)) leftKey = key;
+    if (/left/i.test(key)) break;
+  }
+  fillStarkHand(starkRight, rightKey, now);
+  if (leftKey) fillStarkHand(starkLeft, leftKey, now);
+}
+
+function processStark(now, dt) {
+  const manipulator = S.stark.manipulator;
+  if (!manipulator) return;
+  const hud = S.stark.hud;
+  if (!starkActive()) {
+    starkInput.right = null;
+    starkInput.left = null;
+    manipulator.update(starkInput, dt, now);
+    S.stark.mode = "ORBIT";
+    S.stark.hovered = null;
+    S.stark.callout = null;
+    hud.closeMenu();
+    hud.setCallout(null);
+    hud.setReticle(null);
+    hud.setScrub(null);
+    hud.setBeam(null);
+    return;
+  }
+
+  sampleStarkHands(now);
+  starkInput.right = starkRight.present ? starkRight : null;
+  starkInput.left = starkLeft.present ? starkLeft : null;
+  starkInput.explode = S.explodeTarget;
+  starkInput.slice = S.slice;
+  const state = manipulator.update(starkInput, dt, now);
+  S.stark.mode = state.mode;
+  S.stark.selected = state.selected;
+  hud.setBeam(state.beam);
+
+  const wrist = radialInput.wrist;
+  if (starkLeft.present) {
+    wrist.x = starkLeft.wristX;
+    wrist.y = starkLeft.wristY;
+  }
+  radialInput.wrist = starkLeft.present ? wrist : null;
+  radialInput.leftGesture = starkLeft.gesture;
+  if (starkRight.present) {
+    radialInput.index.x = starkRight.screenX;
+    radialInput.index.y = starkRight.screenY;
+  }
+  radialInput.indexGesture = starkRight.gesture;
+  radialInput.now = now;
+  const action = hud.updateRadial(radialInput);
+  radialInput.wrist = wrist;
+  if (action) runRadialAction(action);
+
+  if (now - S.stark.lastHudAt < 90) return;
+  S.stark.lastHudAt = now;
+  telemetryInput.confidence = S.trackConfidence;
+  telemetryInput.mode = state.mode;
+  telemetryInput.fps = S.fps;
+  hud.setTelemetry(telemetryInput);
+  hud.setPose(state.position, state.rotation);
+  hud.setReticle(state.reticle);
+  hud.setScrub(state.scrub);
+  const hoverId = manipulator.hoveredId;
+  const hovered = hoverId ? findPart(S.compiled, hoverId) : null;
+  if (hovered) {
+    const info = manipulator.info;
+    S.stark.callout = {
+      x: info.screenX,
+      y: info.screenY,
+      name: info.name,
+      id: info.id,
+      role: info.role,
+      local: formatXyz(info.local),
+      dims: formatDims(info.dims),
+    };
+    hud.setCallout(S.stark.callout);
+  } else {
+    S.stark.callout = null;
+    hud.setCallout(null);
+  }
+}
+
+function starkHover(info) {
+  S.stark.hovered = info?.id || null;
+  if (!info) {
+    S.stark.callout = null;
+    S.stark.hud.setCallout(null);
+    return;
+  }
+  S.stark.synth.hover(performance.now());
+  S.stark.callout = {
+    x: info.screenX,
+    y: info.screenY,
+    name: info.name,
+    id: info.id,
+    role: info.role,
+    local: formatXyz(info.local),
+    dims: formatDims(info.dims),
+  };
+  S.stark.hud.setCallout(S.stark.callout);
+}
+
+function starkGrab(info) {
+  S.stark.selected = info?.id || null;
+  S.stark.synth.lock();
+}
+
+function starkRelease(info) {
+  S.stark.synth.release();
+  if (info?.id) S.stark.selected = info.id;
+}
+
+function starkReassemble(id) {
+  S.stark.synth.materialize();
+  S.stark.synth.sweep(-1);
+  S.stark.selected = null;
+  S.stark.callout = null;
+  S.stark.hud.setCallout(null);
+  toast(id === "all" ? "Reassembled — every part home" : `Reassembled ${id}`, "", 2200);
+}
+
+function starkScrub(payload) {
+  if (!payload) return;
+  if (payload.mode === "explode") {
+    S.explodeTarget = payload.value;
+    syncExplode();
+    S.stark.synth.sweep(1);
+  } else {
+    S.slice = payload.value;
+    const box = $("opt-slice");
+    if (box && !box.checked) box.checked = true;
+    syncSlice();
+    S.stark.synth.sweep(-1);
+  }
+}
+
+function runRadialAction(action) {
+  if (action === "isolate") {
+    const id = S.stark.hovered || S.stark.manipulator?.activeId || S.stark.selected;
+    if (!id || !S.compiled) {
+      toast("Point at a part, then choose Isolate", "warn", 2600);
+      return;
+    }
+    S.isolateRestore?.();
+    S.isolateRestore = isolatePart(S.compiled, id);
+    S.stark.selected = id;
+    S.stark.synth.snap();
+    toast(`Isolated ${id}`, "", 2000);
+  } else if (action === "explode") {
+    S.explodeTarget = S.explodeTarget > 0.05 ? 0 : 0.65;
+    syncExplode();
+    S.stark.synth.sweep(S.explodeTarget ? 1 : -1);
+  } else if (action === "slice") {
+    const box = $("opt-slice");
+    if (box) box.checked = !box.checked;
+    if (box?.checked) {
+      S.slice = S.slice > 0.05 && S.slice < 0.95 ? S.slice : 0.5;
+      syncSlice();
+    } else {
+      applySlice();
+    }
+    S.stark.synth.sweep(box?.checked ? 1 : -1);
+    toast(`Slice ${box?.checked ? "on" : "off"}`, "", 1800);
+  } else if (action === "voice") {
+    captureVoiceEdit();
   }
 }
 
@@ -1369,7 +1747,7 @@ function drawHud() {
   hud.setTransform(dpr, 0, 0, dpr, 0, 0);
   hud.clearRect(0, 0, w, h);
 
-  if (S.mode === "hand" && S.showSkeleton && (S.reads || []).length) {
+  if (S.mode === "hand" && S.showSkeleton && S.reads?.length) {
     const r = videoRect();
     const pt = (lm) => [r.x + (1 - lm.x) * r.w, r.y + lm.y * r.h];
 
@@ -1391,7 +1769,7 @@ function drawHud() {
 
       hud.fillStyle = "rgba(233, 238, 249, 0.4)";
       for (let i = 0; i < hand.length; i++) {
-        if (FINGERS.some((f) => f.tip === i)) continue;
+        if (FINGER_TIPS.has(i)) continue;
         const [x, y] = pt(hand[i]);
         hud.beginPath();
         hud.arc(x, y, 1.9, 0, Math.PI * 2);
@@ -1418,7 +1796,10 @@ function drawHud() {
       });
     });
 
-    const active = S.reads.find((read) => read.lm === S.hand) || S.reads[0];
+    let active = S.reads[0];
+    for (let i = 0; i < S.reads.length; i += 1) {
+      if (S.reads[i].lm === S.hand) { active = S.reads[i]; break; }
+    }
     const [tx, ty] = pt(active.lm[8]);
     const [qx, qy] = pt(active.lm[4]);
     const pinching = active.gesture === "pinch-index";
@@ -1477,6 +1858,14 @@ function drawHud() {
     hud.font = "11px 'JetBrains Mono', monospace";
     hud.textAlign = "center";
     hud.fillText("raise a hand — pinch draws · peace orbits · point at a side button to undo", w / 2, h - 150);
+  }
+
+  if (S.stark.on && S.holo && S.generated) {
+    telemetryInput.confidence = S.trackConfidence;
+    telemetryInput.mode = S.stark.mode;
+    telemetryInput.fps = S.fps;
+    S.stark.hud.setTelemetry(telemetryInput);
+    S.stark.hud.draw(hud, w, h, performance.now());
   }
 }
 
@@ -1657,6 +2046,8 @@ function setHolo(on) {
     if (S.compiled) {
       disposeGroup(modelGroup);
       S.compiled = null;
+      S.stark.manipulator?.clear();
+      S.stark.history.clear();
       if (S.legacySpec) buildModel(S.legacySpec);
       else clearModelView();
     } else {
@@ -1740,8 +2131,10 @@ function buildModel(spec) {
     return;
   }
 
-  const frame = frameModel(modelGroup);
-  flyCamera(frame.pos, frame.center, 950);
+  if (fly) {
+    const frame = frameModel(modelGroup);
+    flyCamera(frame.pos, frame.center, 950);
+  }
   const bounds = new THREE.Box3().setFromObject(modelGroup);
   grid.position.y = bounds.min.y - 0.03;
   shadowCatcher.position.set(bounds.getCenter(new THREE.Vector3()).x, bounds.min.y - 0.01, bounds.getCenter(new THREE.Vector3()).z);
@@ -1847,6 +2240,7 @@ function clearModelView() {
    local: no network call happens on explode, slice, palette or telemetry. */
 function loadHologram(blueprint, vfx, {
   source = "local", model = null, ms = 0, announce = true,
+  fly = true, reveal = true, keepHistory = false,
 } = {}) {
   let compiled;
   try {
@@ -1875,15 +2269,22 @@ function loadHologram(blueprint, vfx, {
   modelGroup.scale.setScalar(1);
 
   setRevealRange(compiled.bounds.min.y, compiled.bounds.max.y);
-  setReveal(0);
-  S.revealing = true;
-  S.revealStart = performance.now();
+  if (reveal) {
+    setReveal(0);
+    S.revealing = true;
+    S.revealStart = performance.now();
+  } else {
+    setReveal(1);
+    S.revealing = false;
+  }
   setExplode(compiled.parts, S.explode);
   setTelemetryVisible(compiled, S.telemetry);
   if (S.holoTint !== "auto") setPalette(compiled, paletteFor(S.holoTint));
 
-  const frame = frameModel(modelGroup);
-  flyCamera(frame.pos, frame.center, 950);
+  if (fly) {
+    const frame = frameModel(modelGroup);
+    flyCamera(frame.pos, frame.center, 950);
+  }
   const bounds = new THREE.Box3().setFromObject(modelGroup);
   grid.position.y = bounds.min.y - 0.03;
   shadowCatcher.position.set(
@@ -1916,6 +2317,16 @@ function loadHologram(blueprint, vfx, {
     __ms: ms,
   };
   paintResult(S.spec);
+
+  if (!keepHistory) S.stark.history.clear();
+  S.stark.manipulator?.setCompiled(compiled);
+  S.stark.hovered = null;
+  S.stark.selected = null;
+  S.stark.callout = null;
+  S.stark.hud.setCallout(null);
+  S.stark.hud.setReticle(null);
+  S.stark.hud.setScrub(null);
+  S.stark.hud.setBeam(null);
 
   if (announce) {
     speech.say(compiled.blueprint.voiceLine || `${compiled.blueprint.title} online.`);
@@ -2117,6 +2528,181 @@ async function sendCommand(raw) {
 
 
 
+/* ------------------------------------------------- point + speak patches */
+
+/* Extracted parts live in the Three.js holders, not in the blueprint. Fold
+   their current transforms back in before describing or patching the scene. */
+function liveBlueprint() {
+  if (!S.holoBlueprint) return null;
+  const base = JSON.parse(JSON.stringify(S.holoBlueprint));
+  for (const part of base.parts || []) {
+    const live = findPart(S.compiled, part.id);
+    if (!live || !live.holder.userData.manipulated) continue;
+    part.position = [live.holder.position.x, live.holder.position.y, live.holder.position.z];
+    part.rotation = [live.holder.rotation.x, live.holder.rotation.y, live.holder.rotation.z];
+    part.scale = [live.holder.scale.x, live.holder.scale.y, live.holder.scale.z];
+  }
+  return base;
+}
+
+function patchSceneSummary() {
+  const blueprint = liveBlueprint();
+  if (!blueprint) return { title: "", parts: [] };
+  return {
+    title: blueprint.title,
+    parts: (blueprint.parts || []).slice(0, 48).map((part) => ({
+      id: part.id,
+      name: part.name,
+      role: part.role,
+      geometry: { type: part.geometry?.type },
+      position: [...part.position],
+      rotation: [...part.rotation],
+      scale: [...part.scale],
+      material: part.material || null,
+    })),
+  };
+}
+
+function patchContext() {
+  return S.stark.hovered
+    || S.stark.manipulator?.activeId
+    || S.stark.selected
+    || (S.compiled?.parts?.length ? S.compiled.parts[0].id : null);
+}
+
+function rebuildFromPatch(blueprint, affected, { label = "", ops = [] } = {}) {
+  const before = S.holoBlueprint;
+  if (!before) return null;
+  S.stark.history.record(before, { affected, label, ops });
+  const compiled = loadHologram(blueprint, S.holoVfx, {
+    source: "patch",
+    ms: 0,
+    announce: false,
+    fly: false,
+    reveal: false,
+    keepHistory: true,
+  });
+  if (!compiled) return null;
+  materializeParts(compiled, affected, performance.now());
+  S.stark.synth.materialize();
+  if (affected.length) S.stark.selected = affected[0];
+  return compiled;
+}
+
+async function requestPatch(instruction) {
+  const text = String(instruction || "").trim().slice(0, 280);
+  if (!text) return;
+  if (!S.holo || !S.compiled || !S.holoBlueprint) {
+    toast("Load a hologram first — then point and speak", "warn", 3600);
+    return;
+  }
+  if (S.stark.busy) return;
+  S.stark.busy = true;
+  const started = performance.now();
+  try {
+    const res = await fetch("/api/patch-hologram", {
+      method: "POST",
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        "Content-Type": "application/json",
+        ...groqHeaders(),
+      },
+      body: JSON.stringify({
+        instruction: text,
+        selectedPartId: patchContext(),
+        sceneSummary: patchSceneSummary(),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `server ${res.status}`);
+    let patch;
+    try {
+      patch = applyPatchOps(liveBlueprint() || S.holoBlueprint, data.ops);
+    } catch (err) {
+      if (err instanceof PatchError) throw new Error(`the patch was rejected: ${err.message}`);
+      throw err;
+    }
+    const compiled = rebuildFromPatch(patch.blueprint, patch.affected, {
+      label: text, ops: patch.inverse,
+    });
+    if (!compiled) throw new Error("the patched model could not be compiled");
+    const line = data.voiceLine || "Patch applied.";
+    toast(`“${text}” · ${line}`, "", 3200);
+    speech.say(line);
+    S.stark.hud.setTelemetry({ confidence: S.trackConfidence, mode: "ISOLATE", fps: S.fps });
+  } catch (err) {
+    toast(`Patch failed: ${requestFailure(err).message}`, "err", 5200);
+  } finally {
+    S.stark.busy = false;
+    void started;
+  }
+}
+
+function undoPatch() {
+  const entry = S.stark.history.undo();
+  if (!entry) {
+    toast("No patch to undo", "warn", 2200);
+    return;
+  }
+  const compiled = loadHologram(entry.blueprint, S.holoVfx, {
+    source: "patch",
+    announce: false,
+    fly: false,
+    reveal: false,
+    keepHistory: true,
+  });
+  if (!compiled) return;
+  materializeParts(compiled, entry.affected, performance.now());
+  S.stark.synth.materialize();
+  toast(entry.label ? `Undid “${entry.label}”` : "Patch undone", "", 2600);
+  speech.say("Undone.");
+}
+
+function captureVoiceEdit() {
+  if (!S.holo || !S.compiled) {
+    toast("Load a hologram first — then point and speak", "warn", 3200);
+    return;
+  }
+  if (S.stark.voiceEdit) return;
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) {
+    toast("Voice edit needs Chrome or Edge", "warn", 3200);
+    return;
+  }
+  const wasListening = S.listening;
+  if (wasListening) stopListening();
+  S.stark.voiceEdit = true;
+  $("btn-mic")?.classList.add("live");
+  S.stark.synth.unlock();
+  const rec = new Recognition();
+  rec.lang = "en-US";
+  rec.continuous = false;
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+  rec.onresult = (event) => {
+    const transcript = event.results?.[0]?.[0]?.transcript;
+    if (transcript) requestPatch(transcript);
+  };
+  rec.onerror = (event) => {
+    if (event.error === "aborted" || event.error === "no-speech") return;
+    toast(`Voice edit off (${event.error})`, "warn", 3200);
+  };
+  rec.onend = () => {
+    S.stark.voiceEdit = false;
+    $("btn-mic")?.classList.remove("live");
+    if (wasListening && !S.listening) startListening();
+  };
+  try {
+    rec.start();
+    const part = patchContext();
+    toast(part ? `Listening — edit “${part}”` : "Listening — speak an edit", "", 3400);
+  } catch {
+    S.stark.voiceEdit = false;
+    $("btn-mic")?.classList.remove("live");
+    toast("The microphone is already in use", "warn", 3200);
+  }
+}
+
 function frameModel(object) {
   // Frame solid parts only: telemetry sprites and particle rings sit outside
   // the silhouette and would otherwise push the camera far back.
@@ -2179,6 +2765,14 @@ function backToDrawing() {
   S.holoBlueprint = null;
   S.holoVfx = null;
   S.legacySpec = null;
+  S.stark.manipulator?.clear();
+  S.stark.history.clear();
+  S.stark.hovered = null;
+  S.stark.selected = null;
+  S.stark.callout = null;
+  S.stark.hud.setCallout(null);
+  S.stark.hud.setReticle(null);
+  S.stark.hud.setBeam(null);
   disposeGroup(modelGroup);
   S.pops = [];
   S.spec = null;
@@ -2356,15 +2950,23 @@ function animate(now) {
 
   trackHands();
   if (S.mode === "hand") processHand();
+  processStark(now, dt);
   if (S.holo && S.generated && S.hands.length) {
-    const tips = [];
     const handDepth = camera.position.distanceTo(controls.target);
+    let count = 0;
     for (const hand of S.hands) {
       for (const index of [4, 8, 12, 16, 20]) {
-        if (hand[index]) tips.push(landmarkToWorld(hand[index], handDepth));
+        if (count >= 4) break;
+        if (hand[index]) {
+          landmarkToWorld(hand[index], handDepth, _tipPool[count]);
+          _tips[count] = _tipPool[count];
+          count += 1;
+        }
       }
+      if (count >= 4) break;
     }
-    setHandPoints(tips.slice(0, 4));
+    for (let i = count; i < 4; i += 1) _tips[i] = null;
+    setHandPoints(_tips);
   } else if (S.holo) {
     clearHandPoints();
   }
@@ -2386,7 +2988,7 @@ function animate(now) {
 
   if (S.generated && S.spec) {
     const anim = S.spec.animation || { type: "spin", speed: 1 };
-    const handDriving = S.mode === "hand" && S.handModel && !!S.hand;
+    const handDriving = S.mode === "hand" && S.handModel && !!S.hand && !starkActive();
     if (handDriving) {
       modelGroup.rotation.y = damp(modelGroup.rotation.y, S.modelYawBase + S.modelYaw, 9, dt);
       modelGroup.rotation.x = damp(modelGroup.rotation.x, S.modelPitch, 9, dt);
@@ -2417,6 +3019,7 @@ function animate(now) {
       }
       animateParts(S.compiled.parts, dt, now / 1000);
       animateRings(S.compiled, dt);
+      animateMaterialize(S.compiled, now);
       if (S.revealing) {
         const t = clamp((now - S.revealStart) / 1200, 0, 1);
         setReveal(easeInOutCubic(t));
@@ -2458,10 +3061,10 @@ function animate(now) {
     if (t >= 1) S.camTween = null;
   }
   if (S.zoomTarget != null) {
-    const offset = camera.position.clone().sub(controls.target);
-    const current = offset.length() || 1;
+    _offset.copy(camera.position).sub(controls.target);
+    const current = _offset.length() || 1;
     const next = damp(current, S.zoomTarget, 9, dt);
-    camera.position.copy(controls.target).add(offset.multiplyScalar(next / current));
+    camera.position.copy(controls.target).add(_offset.multiplyScalar(next / current));
     if (Math.abs(next - S.zoomTarget) < 0.01) S.zoomTarget = null;
   }
 
@@ -2550,7 +3153,7 @@ function setBloom(on, { announce = false } = {}) {
 
 function applyQuality() {
   // bloom adds a full-screen pass per frame, so cap DPR lower while it is on
-  const cap = S.quality.bloom ? 1.5 : 2;
+  const cap = S.quality.bloom ? 1.5 : 1.75;
   const base = Math.min(window.devicePixelRatio || 1, cap);
   renderer.setPixelRatio(base * S.quality.scale);
   resize();
@@ -2610,7 +3213,7 @@ function resizeFeed() {
 
 function startFeed() {
   if (feed.active) return true;
-  if (!feed.compositor) feed.compositor = createCompositor({ video, glCanvas });
+  if (!feed.compositor) feed.compositor = createCompositor({ video, glCanvas, hudCanvas });
   resizeFeed();
   feed.compositor.draw({ mirror: true, showVideo: S.showVideo });
   const stream = feed.compositor.capture(feedFps());
@@ -2814,6 +3417,45 @@ $("opt-holo").addEventListener("change", (e) => {
   setHolo(e.target.checked);
 });
 
+function setStarkAudio(on) {
+  S.stark.synth.setEnabled(on);
+  const box = $("opt-audio");
+  if (box) box.checked = on;
+  const button = $("btn-audio");
+  if (button) button.setAttribute("aria-pressed", String(on));
+  if (on) {
+    S.stark.synth.unlock();
+    S.stark.synth.hover(0);
+  }
+}
+
+$("opt-stark")?.addEventListener("change", (e) => {
+  S.stark.on = e.target.checked;
+  if (!S.stark.on) {
+    S.stark.hud.closeMenu();
+    S.stark.hud.setCallout(null);
+    S.stark.hud.setReticle(null);
+    S.stark.hud.setScrub(null);
+    S.stark.callout = null;
+    S.stark.manipulator?.clear();
+  }
+  toast(`Stark hand CAD ${S.stark.on ? "on" : "off"}`, "", 1800);
+});
+
+$("opt-audio")?.addEventListener("change", (e) => setStarkAudio(e.target.checked));
+$("opt-hand-hz")?.addEventListener("change", (e) => {
+  S.handHz = clamp(Number(e.target.value) || 30, 12, 30);
+  toast(`Hand inference ${S.handHz} Hz`, "", 1600);
+});
+$("btn-audio")?.addEventListener("click", () => setStarkAudio(!S.stark.synth.enabled));
+$("btn-mic")?.addEventListener("click", captureVoiceEdit);
+$("btn-voice-patch")?.addEventListener("click", captureVoiceEdit);
+$("btn-undo-patch")?.addEventListener("click", undoPatch);
+
+const unlockStarkAudio = () => S.stark.synth.unlock();
+window.addEventListener("pointerdown", unlockStarkAudio, { once: true });
+window.addEventListener("keydown", unlockStarkAudio, { once: true });
+
 $("opt-holo-tint").addEventListener("change", (e) => {
   S.holoTint = e.target.value;
   if (S.compiled) setPalette(S.compiled, paletteFor(S.holoTint));
@@ -2957,16 +3599,31 @@ document.addEventListener("keydown", (e) => {
   const toolIndex = "12345678".indexOf(k);
   if (toolIndex >= 0) setTool(TOOLS[toolIndex].id, false);
   else if (k === "c") clearStrokes();
-  else if (k === "z") (e.shiftKey ? redoStroke() : undo());
+  else if (k === "z") {
+    if (!e.shiftKey && S.generated && S.holo && S.stark.history.canUndo()) undoPatch();
+    else if (e.shiftKey) redoStroke();
+    else undo();
+  }
   else if (k === "y") redoStroke();
   else if (k === "g") generate();
   else if (k === "m") setVoice(!S.voice);
   else if (k === "p") snapshot();
   else if (k === "t") cycleTool(1);
+  else if (k === "v") {
+    if (S.generated && S.holo) captureVoiceEdit();
+  }
+  else if (k === "r") {
+    if (S.generated && S.holo) {
+      const count = S.stark.manipulator?.reassembleAll() || 0;
+      if (count) starkReassemble("all");
+      else toast("Nothing is extracted", "", 1600);
+    }
+  }
   else if (k === "escape") {
     $("panel").hidden = true;
     document.body.classList.remove("panel-open");
     resultCard.hidden = true;
+    S.stark.hud.closeMenu();
   }
 });
 
@@ -3120,6 +3777,7 @@ async function boot() {
       S, buildModel, setTool, shapePoints, generate, backToDrawing, snapshot,
       setHolo, setBloom, startFeed, stopFeed, toggleRecord, feed, bloom, renderer,
       loadHologram, loadDemoHologram, applyAction, sendCommand, setExplode, applySlice,
+      requestPatch, undoPatch, captureVoiceEdit, runRadialAction, starkReassemble,
     };
   }
   try {

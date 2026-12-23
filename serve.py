@@ -12,7 +12,7 @@ import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from lib import air3d, hologram, http_util
+from lib import air3d, hologram, patch, http_util
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -46,7 +46,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, {"ok": True, "version": air3d.VERSION})
         if path == "/api/status":
             return self._json(200, air3d.status_payload())
-        if path in ("/api/generate", "/api/hologram", "/api/command", "/api/voice"):
+        if path in ("/api/generate", "/api/hologram", "/api/command", "/api/voice", "/api/patch-hologram"):
             return self._json(405, {"error": "use POST"}, {"Allow": "POST"})
         if path.startswith("/api/"):
             return self._json(404, {"error": "no such endpoint"})
@@ -57,8 +57,9 @@ class Handler(SimpleHTTPRequestHandler):
     def _guarded(self, limiter, limit, validate, run, *, what="request", crash=None):
         allowed, retry = limiter.allow(http_util.client_id(self))
         if not allowed:
+            plural = what if what.endswith("s") else f"{what}s"
             return self._json(
-                429, {"error": f"too many {what}s, try again in {retry}s"}, {"Retry-After": str(retry)}
+                429, {"error": f"too many {plural}, try again in {retry}s"}, {"Retry-After": str(retry)}
             )
         payload, error, status = http_util.read_json(self, limit)
         if error:
@@ -97,6 +98,13 @@ class Handler(SimpleHTTPRequestHandler):
                 hologram.COMMAND_LIMITER, 64 * 1024, hologram.validate_command_request,
                 lambda payload: hologram.route_command(payload, key), what="command",
                 crash="the command router",
+            )
+        if path == "/api/patch-hologram":
+            return self._guarded(
+                patch.PATCH_LIMITER, patch.MAX_BODY,
+                patch.validate_patch_request,
+                lambda payload: patch.generate_patch(payload, key), what="patches",
+                crash="the patch engine",
             )
         if path == "/api/voice":
             return self._voice(key)

@@ -1,0 +1,461 @@
+/* Bimanual part-level CAD manipulation for a compiled hologram.
+
+   Right hand is the manipulator: POINT raycasts and hovers, PINCH_GRAB pulls a
+   sub-mesh out of the assembly. Left hand is the modifier: PINCH_GRAB is a
+   precision clutch, TWO_FINGER_LOCK scrubs explode/slice. Every vector used in
+   the frame path is preallocated. */
+
+import * as THREE from "three";
+import { findPart, setPartHover } from "../compiler.js";
+import {
+  GRID_STEP, ANGLE_STEP_DEG, snapTo, snapAngle, scrubValue, damp,
+  palmRoll, angleDelta,
+} from "./manip-math.js";
+
+const BOUND = 18;
+const DOUBLE_PINCH_MS = 460;
+const SCRUB_SPAN = 240;
+
+export class StarkManipulator {
+  constructor({ camera, canvas, callbacks = {} }) {
+    this.camera = camera;
+    this.canvas = canvas;
+    this.callbacks = callbacks;
+    this.compiled = null;
+    this.meshes = [];
+    this.raycaster = new THREE.Raycaster();
+    this.raycaster.far = 80;
+    this.ndc = new THREE.Vector2();
+    this.hits = [];
+    this.plane = new THREE.Plane();
+    this.normal = new THREE.Vector3();
+    this.worldPos = new THREE.Vector3();
+    this.pointer = new THREE.Vector3();
+    this.delta = new THREE.Vector3();
+    this.projected = new THREE.Vector3();
+    this.box = new THREE.Box3();
+    this.size = new THREE.Vector3();
+    this.beam = { active: false, x1: 0, y1: 0, x2: 0, y2: 0 };
+
+    this.hoverId = null;
+    this.selectedId = null;
+    this.hoverLevel = 0;
+    this.wasPinching = false;
+    this.grab = null;
+    this.lastReleaseAt = 0;
+    this.lastReleaseId = null;
+    this.returning = [];
+    this.extracted = new Set();
+    this.clutchMix = 0;
+    this.scrub = null;
+    this.lastScrubValue = -1;
+    this.lastRayAt = 0;
+
+    this.info = {
+      id: "", name: "", role: "", material: null,
+      local: [0, 0, 0], rotation: [0, 0, 0], dims: [1, 1, 1],
+      screenX: 0, screenY: 0,
+    };
+    this.state = {
+      mode: "ORBIT",
+      clutch: false,
+      hover: null,
+      selected: null,
+      extracted: 0,
+      reticle: null,
+      scrub: null,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      dims: [1, 1, 1],
+    };
+    this._reticle = { x: 0, y: 0, radius: 46, snap: "GRID 0.1 · 15°" };
+  }
+
+  setCompiled(compiled) {
+    this._clearHover();
+    if (this.grab?.part) this.grab.part.holder.userData.manipulated = false;
+    this.compiled = compiled || null;
+    this.meshes = compiled ? compiled.parts.map((part) => part.mesh) : [];
+    this.hoverId = null;
+    this.selectedId = null;
+    this.grab = null;
+    this.returning.length = 0;
+    this.extracted.clear();
+    this.scrub = null;
+    this.scrubState = { mode: "", value: 0, label: "" };
+    this.clutchMix = 0;
+    this.wasPinching = false;
+    this.lastReleaseAt = 0;
+    this.lastReleaseId = null;
+    this.state.hover = null;
+    this.state.selected = null;
+    this.state.reticle = null;
+    this.state.scrub = null;
+    this.state.extracted = 0;
+    this.state.beam = this.beam;
+    this.beam.active = false;
+  }
+
+  clear() {
+    this.setCompiled(null);
+  }
+
+  get hoveredId() {
+    return this.hoverId;
+  }
+
+  get activeId() {
+    return this.grab?.part?.id || this.selectedId || this.hoverId;
+  }
+
+  _screenPoint(part) {
+    const width = this.canvas.clientWidth || 1;
+    const height = this.canvas.clientHeight || 1;
+    part.holder.getWorldPosition(this.worldPos);
+    this.projected.copy(this.worldPos).project(this.camera);
+    this.info.screenX = (this.projected.x * 0.5 + 0.5) * width;
+    this.info.screenY = (-this.projected.y * 0.5 + 0.5) * height;
+    return this.info;
+  }
+
+  _fillInfo(part) {
+    const data = part.holder.userData;
+    this.info.id = part.id;
+    this.info.name = data.name || part.id;
+    this.info.role = data.role || "";
+    this.info.material = data.material || null;
+    this.info.local[0] = part.holder.position.x;
+    this.info.local[1] = part.holder.position.y;
+    this.info.local[2] = part.holder.position.z;
+    this.info.rotation[0] = THREE.MathUtils.radToDeg(part.holder.rotation.x);
+    this.info.rotation[1] = THREE.MathUtils.radToDeg(part.holder.rotation.y);
+    this.info.rotation[2] = THREE.MathUtils.radToDeg(part.holder.rotation.z);
+    this._screenPoint(part);
+    return this.info;
+  }
+
+  _measure(part) {
+    this.box.setFromObject(part.mesh);
+    this.box.getSize(this.size);
+    this.info.dims[0] = this.size.x;
+    this.info.dims[1] = this.size.y;
+    this.info.dims[2] = this.size.z;
+  }
+
+  _setHover(part) {
+    if (this.hoverId === (part?.id || null)) return;
+    this._clearHover();
+    if (!part) return;
+    this.hoverId = part.id;
+    const base = part.edges.material.userData.baseOpacity ?? part.edges.material.opacity;
+    part.edges.material.userData.baseOpacity = base;
+    part.edges.material.opacity = Math.min(1, base * 1.9 + 0.2);
+    this.hoverLevel = 0;
+    this._measure(part);
+    const info = this._fillInfo(part);
+    this.callbacks.onHover?.(info);
+  }
+
+  _clearHover() {
+    if (!this.hoverId) return;
+    for (const part of this.compiled?.parts || []) {
+      if (part.id === this.hoverId) {
+        const base = part.edges.material.userData.baseOpacity ?? part.edges.material.opacity;
+        part.edges.material.opacity = base;
+        break;
+      }
+    }
+    this.hoverId = null;
+    this.hoverLevel = 0;
+    setPartHover(this.compiled, null, 0);
+    this.callbacks.onHover?.(null);
+  }
+
+  _rayAt(screenX, screenY) {
+    const width = this.canvas.clientWidth || 1;
+    const height = this.canvas.clientHeight || 1;
+    this.ndc.set((screenX / width) * 2 - 1, -(screenY / height) * 2 + 1);
+    this.raycaster.setFromCamera(this.ndc, this.camera);
+    return this.raycaster;
+  }
+
+  _pick(right) {
+    if (!right) return null;
+    this._rayAt(right.screenX, right.screenY);
+    this.hits.length = 0;
+    this.raycaster.intersectObjects(this.meshes, false, this.hits);
+    for (const hit of this.hits) {
+      const id = hit.object?.userData?.partId;
+      if (id) return findPart(this.compiled, id);
+    }
+    return null;
+  }
+
+  _clutchTarget(left) {
+    return left?.gesture === "PINCH_GRAB" ? 1 : 0;
+  }
+
+  _beginGrab(part, right, now) {
+    const data = part.holder.userData;
+    this.camera.getWorldDirection(this.normal);
+    part.holder.getWorldPosition(this.worldPos);
+    this.plane.setFromNormalAndCoplanarPoint(this.normal, this.worldPos);
+    this._rayAt(right.screenX, right.screenY);
+    if (!this.raycaster.ray.intersectPlane(this.plane, this.pointer)) this.pointer.copy(this.worldPos);
+    data.manipulated = true;
+    this.grab = {
+      part,
+      startPointer: this.pointer.clone(),
+      startPosition: part.holder.position.clone(),
+      startRotation: part.holder.rotation.clone(),
+      startRoll: palmRoll(right.lm),
+      startScreenX: right.screenX,
+      startScreenY: right.screenY,
+      moved: 0,
+    };
+    this.selectedId = part.id;
+    this.extracted.add(part.id);
+    this._measure(part);
+    this.callbacks.onGrab?.(this._fillInfo(part));
+  }
+
+  _moveGrab(right) {
+    const grab = this.grab;
+    if (!grab) return;
+    this._rayAt(right.screenX, right.screenY);
+    const hit = this.raycaster.ray.intersectPlane(this.plane, this.pointer);
+    if (!hit) return;
+    this.delta.copy(this.pointer).sub(grab.startPointer);
+    grab.moved = Math.max(grab.moved, this.delta.length());
+
+    const sensitivity = 1 - 0.85 * this.clutchMix;
+    const holder = grab.part.holder;
+    let x = grab.startPosition.x + this.delta.x * sensitivity;
+    let y = grab.startPosition.y + this.delta.y * sensitivity;
+    let z = grab.startPosition.z + this.delta.z * sensitivity;
+    if (this.clutchMix > 0.5) {
+      x = snapTo(x, GRID_STEP);
+      y = snapTo(y, GRID_STEP);
+      z = snapTo(z, GRID_STEP);
+    }
+    holder.position.set(
+      THREE.MathUtils.clamp(x, -BOUND, BOUND),
+      THREE.MathUtils.clamp(y, -BOUND, BOUND),
+      THREE.MathUtils.clamp(z, -BOUND, BOUND)
+    );
+
+    const roll = angleDelta(grab.startRoll, palmRoll(right.lm)) * sensitivity;
+    let yaw = grab.startRotation.y + roll;
+    if (this.clutchMix > 0.5) yaw = snapAngle(yaw, ANGLE_STEP_DEG);
+    holder.rotation.set(grab.startRotation.x, yaw, grab.startRotation.z, "YXZ");
+  }
+
+  _endGrab(now) {
+    const grab = this.grab;
+    if (!grab) return;
+    const data = grab.part.holder.userData;
+    const info = this._fillInfo(grab.part);
+    this.lastReleaseAt = now;
+    this.lastReleaseId = grab.part.id;
+    if (grab.moved < 0.03) {
+      data.manipulated = false;
+      this.extracted.delete(grab.part.id);
+      grab.part.holder.position.copy(data.basePosition);
+      grab.part.holder.rotation.copy(data.baseRotation);
+      grab.part.holder.scale.copy(data.baseScale);
+    }
+    this.grab = null;
+    this.callbacks.onRelease?.(info);
+  }
+
+  reassemblePart(nodeId, { silent = false } = {}) {
+    const part = findPart(this.compiled, nodeId);
+    if (!part) return false;
+    const data = part.holder.userData;
+    if (!data.manipulated && part.holder.position.distanceToSquared(data.basePosition) < 1e-6) return false;
+    data.manipulated = true;
+    if (!this.returning.some((entry) => entry.part === part)) {
+      this.returning.push({
+        part,
+        position: part.holder.position.clone(),
+        rotation: part.holder.rotation.clone(),
+        scale: part.holder.scale.clone(),
+      });
+    }
+    this.extracted.delete(nodeId);
+    if (!silent) this.callbacks.onReassemble?.(nodeId);
+    return true;
+  }
+
+  reassembleAll({ silent = false } = {}) {
+    let count = 0;
+    const ids = new Set(this.extracted);
+    if (this.selectedId) ids.add(this.selectedId);
+    for (const nodeId of ids) {
+      if (this.reassemblePart(nodeId, { silent: true })) count += 1;
+    }
+    this.selectedId = null;
+    if (count && !silent) this.callbacks.onReassemble?.("all");
+    return count;
+  }
+
+  _updateReturning(dt) {
+    for (let i = this.returning.length - 1; i >= 0; i -= 1) {
+      const entry = this.returning[i];
+      const holder = entry.part.holder;
+      const data = holder.userData;
+      holder.position.x = damp(holder.position.x, data.basePosition.x, 8, dt);
+      holder.position.y = damp(holder.position.y, data.basePosition.y, 8, dt);
+      holder.position.z = damp(holder.position.z, data.basePosition.z, 8, dt);
+      holder.rotation.x = damp(holder.rotation.x, data.baseRotation.x, 8, dt);
+      holder.rotation.y = damp(holder.rotation.y, data.baseRotation.y, 8, dt);
+      holder.rotation.z = damp(holder.rotation.z, data.baseRotation.z, 8, dt);
+      holder.scale.x = damp(holder.scale.x, data.baseScale.x, 8, dt);
+      holder.scale.y = damp(holder.scale.y, data.baseScale.y, 8, dt);
+      holder.scale.z = damp(holder.scale.z, data.baseScale.z, 8, dt);
+      const close = holder.position.distanceToSquared(data.basePosition) < 1e-5
+        && Math.abs(holder.rotation.x - data.baseRotation.x) < 1e-3
+        && Math.abs(holder.rotation.y - data.baseRotation.y) < 1e-3
+        && Math.abs(holder.rotation.z - data.baseRotation.z) < 1e-3;
+      if (close) {
+        holder.position.copy(data.basePosition);
+        holder.rotation.copy(data.baseRotation);
+        holder.scale.copy(data.baseScale);
+        data.manipulated = false;
+        this.returning.splice(i, 1);
+      }
+    }
+  }
+
+  _beginScrub(left, input) {
+    this.scrub = {
+      startX: left.screenX,
+      startY: left.screenY,
+      startExplode: Number(input.explode) || 0,
+      startSlice: Number(input.slice) || 0,
+      mode: null,
+      value: 0,
+    };
+    this.lastScrubValue = -1;
+  }
+
+  _updateScrub(left, input) {
+    if (!left || left.gesture !== "TWO_FINGER_LOCK") {
+      if (this.scrub) {
+        this.scrub = null;
+        this.state.scrub = null;
+        this.callbacks.onScrub?.(null);
+      }
+      return;
+    }
+    if (!this.scrub) this._beginScrub(left, input);
+    const scrub = this.scrub;
+    const dx = left.screenX - scrub.startX;
+    const dy = left.screenY - scrub.startY;
+    if (!scrub.mode) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      scrub.mode = Math.abs(dy) >= Math.abs(dx) ? "explode" : "slice";
+    }
+    const value = scrub.mode === "explode"
+      ? scrubValue(scrub.startExplode, -dy, SCRUB_SPAN)
+      : scrubValue(scrub.startSlice, dx, SCRUB_SPAN);
+    scrub.value = value;
+    this.scrubState.mode = scrub.mode;
+    this.scrubState.value = value;
+    this.scrubState.label = scrub.mode === "explode" ? "EXPLODE" : "SLICE";
+    this.state.scrub = this.scrubState;
+    if (Math.abs(value - this.lastScrubValue) < 0.002) return;
+    this.lastScrubValue = value;
+    this.callbacks.onScrub?.({ mode: scrub.mode, value });
+  }
+
+  _updateReticle(part) {
+    if (!part || this.clutchMix <= 0.18) {
+      this.state.reticle = null;
+      return null;
+    }
+    const info = this._fillInfo(part);
+    const width = this.canvas.clientWidth || 1;
+    this._reticle.x = info.screenX;
+    this._reticle.y = info.screenY;
+    this._reticle.radius = THREE.MathUtils.clamp(
+      Math.max(info.dims[0], info.dims[1], info.dims[2]) * (width / 12), 34, 92
+    );
+    this.state.reticle = this._reticle;
+    return this._reticle;
+  }
+
+  update(input, dt, now = 0) {
+    const right = input?.right || null;
+    const left = input?.left || null;
+
+    this.clutchMix = damp(this.clutchMix, this._clutchTarget(left), 10, dt);
+    this.state.clutch = this.clutchMix > 0.5;
+
+    const pinching = right?.gesture === "PINCH_GRAB";
+    if (pinching && !this.wasPinching && right) {
+      const recent = now - this.lastReleaseAt < DOUBLE_PINCH_MS ? this.lastReleaseId : null;
+      const target = this.hoverId
+        ? findPart(this.compiled, this.hoverId)
+        : recent ? findPart(this.compiled, recent) : null;
+      const double = target && this.lastReleaseId === target.id
+        && now - this.lastReleaseAt < DOUBLE_PINCH_MS;
+      if (double) {
+        this.reassemblePart(target.id);
+      } else if (target) {
+        this._beginGrab(target, right, now);
+      }
+    }
+    this.wasPinching = pinching;
+
+    if (this.grab) {
+      if (pinching && right) this._moveGrab(right);
+      else this._endGrab(now);
+    }
+
+    if (!this.grab && right && (right.gesture === "POINT" || right.gesture === "PINCH_GRAB")) {
+      const part = this._pick(right);
+      this._setHover(part);
+    } else if (!this.grab) {
+      this._clearHover();
+    }
+
+    if (this.hoverId && this.hoverLevel < 1) {
+      this.hoverLevel = Math.min(1, this.hoverLevel + dt * 7);
+      setPartHover(this.compiled, this.hoverId, this.hoverLevel);
+    }
+
+    this._updateScrub(left, input);
+    this._updateReturning(dt);
+
+    const active = this.grab?.part || findPart(this.compiled, this.selectedId) || findPart(this.compiled, this.hoverId);
+    this._updateReticle(active);
+    if (active) {
+      this._fillInfo(active);
+      this.state.position[0] = this.info.local[0];
+      this.state.position[1] = this.info.local[1];
+      this.state.position[2] = this.info.local[2];
+      this.state.rotation[0] = this.info.rotation[0];
+      this.state.rotation[1] = this.info.rotation[1];
+      this.state.rotation[2] = this.info.rotation[2];
+      this.state.dims[0] = this.info.dims[0];
+      this.state.dims[1] = this.info.dims[1];
+      this.state.dims[2] = this.info.dims[2];
+    }
+    const beam = this.beam;
+    beam.active = !!(right && this.hoverId
+      && (right.gesture === "POINT" || right.gesture === "PINCH_GRAB"));
+    if (beam.active) {
+      beam.x1 = right.screenX;
+      beam.y1 = right.screenY;
+      beam.x2 = this.info.screenX;
+      beam.y2 = this.info.screenY;
+    }
+    this.state.beam = beam;
+    this.state.extracted = this.extracted.size;
+    this.state.mode = this.state.scrub ? "EXPLODE" : this.state.clutch ? "PRECISION" : active ? "ISOLATE" : "ORBIT";
+    this.state.hover = this.hoverId ? this.info : null;
+    this.state.selected = this.selectedId;
+    return this.state;
+  }
+}

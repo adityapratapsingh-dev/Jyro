@@ -80,6 +80,9 @@ uniform float uFlicker;
 uniform float uGlitch;
 uniform float uSliceOn;
 uniform float uSliceY;
+uniform float uHover;
+uniform float uFlash;
+uniform float uFlashY;
 
 varying vec3 vNormalV;
 varying vec3 vViewDir;
@@ -104,13 +107,18 @@ void main() {
   float drop = 1.0 - band * 0.65 * uGlitch;
 
   float edgeGlow = smoothstep(0.22, 0.0, abs(vCut));
+  float flashBand = smoothstep(0.16, 0.0, abs(vWorld.y - uFlashY)) * uFlash;
+  float hoverGlow = uHover * (0.22 + fresnel * 0.7);
   float alpha = (0.07 + fresnel * 0.85 + scan * 0.10 + fine * 0.03
-                 + edgeGlow * 0.55 + vContact * 0.9) * uOpacity * flicker * drop;
+                 + edgeGlow * 0.55 + vContact * 0.9
+                 + hoverGlow * 0.35 + flashBand * 0.8) * uOpacity * flicker * drop;
 
-  vec3 color = mix(uCore, uRim, clamp(fresnel + scan * 0.25, 0.0, 1.0));
+  vec3 color = mix(uCore, uRim, clamp(fresnel + scan * 0.25 + hoverGlow, 0.0, 1.0));
   color += uRim * scan * 0.35;
   color += uAccent * edgeGlow * 0.8;
   color += uAccent * vContact * 1.2;
+  color += uAccent * hoverGlow * 0.9;
+  color += uAccent * flashBand * 1.6;
 
   gl_FragColor = vec4(color, clamp(alpha, 0.0, 1.0));
 }
@@ -134,6 +142,7 @@ const shared = {
 export function createHologramMaterial({
   preset = "cyan",
   tint = null,
+  tintMix = 0.35,
   opacity = 1,
   scan = 26,
   speed = 1.5,
@@ -144,7 +153,7 @@ export function createHologramMaterial({
   const core = vfx?.palette?.secondary || palette.core;
   const accent = vfx?.palette?.accent || palette.accent;
   const rim = new THREE.Color(primary);
-  if (tint) rim.lerp(new THREE.Color(tint), 0.35);
+  if (tint) rim.lerp(new THREE.Color(tint), Math.min(1, Math.max(0, tintMix)));
 
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -166,6 +175,9 @@ export function createHologramMaterial({
       uFresnelPower: { value: vfx?.fresnelPower ?? 2.4 },
       uFresnelIntensity: { value: vfx?.fresnelIntensity ?? 1 },
       uFlicker: { value: vfx?.flickerAmount ?? 0.12 },
+      uHover: { value: 0 },
+      uFlash: { value: 0 },
+      uFlashY: { value: 0 },
     },
     vertexShader,
     fragmentShader,
@@ -211,7 +223,7 @@ export function setSlice(enabled, y = 999) {
 
 /* Live MediaPipe fingertips in world space. Extra points are ignored. */
 export function setHandPoints(points) {
-  const list = Array.isArray(points) ? points.slice(0, MAX_HAND_POINTS) : [];
+  const list = Array.isArray(points) ? points : [];
   let active = 0;
   for (let i = 0; i < MAX_HAND_POINTS; i += 1) {
     const point = list[i];
@@ -233,6 +245,22 @@ export function clearHandPoints() {
 export function updateHologram(seconds) {
   shared.uTime.value = seconds;
   shared.uGlitch.value = glitchPulse(seconds);
+}
+
+export function setHologramHover(material, amount) {
+  if (!isHologramMaterial(material)) return;
+  material.uniforms.uHover.value = Math.min(1, Math.max(0, Number(amount) || 0));
+}
+
+export function setHologramFlash(material, amount, worldY = 0) {
+  if (!isHologramMaterial(material)) return;
+  material.uniforms.uFlash.value = Math.min(1, Math.max(0, Number(amount) || 0));
+  material.uniforms.uFlashY.value = Number.isFinite(worldY) ? worldY : 0;
+}
+
+export function setHologramTint(material, color, mix = 1) {
+  if (!isHologramMaterial(material) || !color) return;
+  material.uniforms.uRim.value.lerp(new THREE.Color(color), Math.min(1, Math.max(0, mix)));
 }
 
 export function isHologramMaterial(material) {
