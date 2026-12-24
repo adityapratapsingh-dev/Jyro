@@ -3594,8 +3594,8 @@ $("btn-demo").addEventListener("click", () => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches("input, textarea, select")) return;
-  const k = e.key.toLowerCase();
+  if (e.target instanceof Element && e.target.matches("input, textarea, select")) return;
+  const k = String(e.key || "").toLowerCase();
   const toolIndex = "12345678".indexOf(k);
   if (toolIndex >= 0) setTool(TOOLS[toolIndex].id, false);
   else if (k === "c") clearStrokes();
