@@ -1410,10 +1410,10 @@ function processHand() {
   }
   S.reads = readsPool;
   let drawing = -1;
-  for (let i = 0; i < reads.length; i += 1) {
-    if (reads[i].gesture === "pinch-index") { drawing = i; break; }
+  for (let i = 0; i < readsPool.length; i += 1) {
+    if (readsPool[i].gesture === "pinch-index") { drawing = i; break; }
   }
-  const active = reads[drawing >= 0 ? drawing : 0];
+  const active = readsPool[drawing >= 0 ? drawing : 0];
   S.hand = active.lm;
   S.read = active;
   S.gesture = active.gesture;
@@ -1426,8 +1426,8 @@ function processHand() {
   // two open hands: the spread between them is the zoom ring
   let bothFree = hands.length === 2;
   if (bothFree) {
-    for (let i = 0; i < reads.length; i += 1) {
-      if (reads[i].gesture === "pinch-index") { bothFree = false; break; }
+    for (let i = 0; i < readsPool.length; i += 1) {
+      if (readsPool[i].gesture === "pinch-index") { bothFree = false; break; }
     }
   }
   if (bothFree) {
@@ -2048,7 +2048,7 @@ function setHolo(on) {
       S.compiled = null;
       S.stark.manipulator?.clear();
       S.stark.history.clear();
-      if (S.legacySpec) buildModel(S.legacySpec);
+      if (S.legacySpec) buildModel(S.legacySpec, { fly: false });
       else clearModelView();
     } else {
       restyleScene();
@@ -2073,7 +2073,7 @@ function setHolo(on) {
   speech.say(want ? "hologram mode" : "standard materials");
 }
 
-function buildModel(spec) {
+function buildModel(spec, { fly = true } = {}) {
   S.spec = spec;
   S.legacySpec = spec;
   S.compiled = null;

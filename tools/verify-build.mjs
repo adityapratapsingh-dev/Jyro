@@ -70,6 +70,23 @@ for (const needle of ["eval(", "new Function", "innerHTML", "document.write"]) {
   if (compiler.includes(needle)) errors.push(`compiler.js contains ${needle}`);
 }
 
+/* app.js is not in jsconfig, so guard it separately against references to
+   names it never declares — those throw ReferenceError only at interaction
+   time (e.g. a hand gesture or Generate), long after the page loads. */
+const tscFlags = [
+  "--noEmit", "--allowJs", "--checkJs", "--target", "ES2022",
+  "--module", "ESNext", "--moduleResolution", "Bundler", "--skipLibCheck",
+];
+let tscOut = "";
+try {
+  execFileSync(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), ...tscFlags, join(staticDir, "app.js")], { stdio: "pipe" });
+} catch (err) {
+  tscOut = `${err.stdout || ""}${err.stderr || ""}`;
+}
+for (const line of tscOut.split("\n")) {
+  if (line.includes("TS2304")) errors.push(`app.js references an undefined name: ${line.trim()}`);
+}
+
 const index = readFileSync(join(staticDir, "index.html"), "utf8");
 if (!index.includes('src="/app.js"')) errors.push("index.html does not load /app.js");
 for (const needle of ["opt-stark", "opt-audio", "btn-mic", "btn-voice-patch", "opt-hand-hz"]) {
