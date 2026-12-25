@@ -12,7 +12,7 @@ import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from lib import air3d, hologram, patch, http_util
+from lib import air3d, hologram, patch, jarvis, http_util
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -46,7 +46,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, {"ok": True, "version": air3d.VERSION})
         if path == "/api/status":
             return self._json(200, air3d.status_payload())
-        if path in ("/api/generate", "/api/hologram", "/api/command", "/api/voice", "/api/patch-hologram"):
+        if path in (
+            "/api/generate", "/api/hologram", "/api/command", "/api/voice",
+            "/api/patch-hologram", "/api/jarvis-command", "/api/jarvis-tts",
+        ):
             return self._json(405, {"error": "use POST"}, {"Allow": "POST"})
         if path.startswith("/api/"):
             return self._json(404, {"error": "no such endpoint"})
@@ -106,11 +109,46 @@ class Handler(SimpleHTTPRequestHandler):
                 lambda payload: patch.generate_patch(payload, key), what="patches",
                 crash="the patch engine",
             )
+        if path == "/api/jarvis-command":
+            return self._guarded(
+                jarvis.JARVIS_LIMITER, jarvis.MAX_BODY, jarvis.validate_request,
+                lambda payload: jarvis.generate_command(payload, key), what="JARVIS request",
+                crash="the JARVIS engine",
+            )
+        if path == "/api/jarvis-tts":
+            return self._jarvis_tts(key)
         if path == "/api/voice":
             return self._voice(key)
         if path.startswith("/api/"):
             return self._json(404, {"error": "no such endpoint"})
         return self._json(405, {"error": "method not allowed"})
+
+    def _jarvis_tts(self, key):
+        allowed, retry = jarvis.TTS_LIMITER.allow(http_util.client_id(self))
+        if not allowed:
+            return self._json(
+                429, {"error": f"too many JARVIS speech requests, try again in {retry}s"},
+                {"Retry-After": str(retry)},
+            )
+        payload, error, status = http_util.read_json(self, jarvis.MAX_BODY)
+        if error:
+            return self._json(status, {"error": error})
+        problem = jarvis.validate_tts_request(payload)
+        if problem:
+            return self._json(400, {"error": problem})
+        try:
+            result = jarvis.tts_payload(payload, key)
+        except jarvis.VoiceUnavailable as exc:
+            return self._json(503, {"error": str(exc), "fallback": "speechSynthesis"})
+        except jarvis.HologramError as exc:
+            return self._json(422, {"error": str(exc)})
+        except Exception:
+            rid = http_util.request_id()
+            traceback.print_exc()
+            return self._json(500, {"error": "JARVIS speech failed", "request_id": rid})
+        if result[0] == "audio":
+            return http_util.send_bytes(self, 200, result[1], result[2])
+        return self._json(200, result[1])
 
     def _voice(self, key):
         allowed, retry = hologram.VOICE_LIMITER.allow(http_util.client_id(self))

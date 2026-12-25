@@ -10,11 +10,18 @@ import { createCompositor } from "./compositor.js";
 import {
   compileBlueprint, DEMO_BLUEPRINT, DEFAULT_VFX, setExplode, animateParts,
   animateRings, setTelemetryVisible, isolatePart, setPalette, partIds,
-  materializeParts, animateMaterialize, clearMaterialize, findPart,
+  materializeParts, animateMaterialize, clearMaterialize, findPart, applyDiagnostics,
 } from "./compiler.js";
 import {
-  createLandmarkFilter, createPoseInterpolator, GestureStateMachine, GESTURES,
+  createLandmarkFilter, createPoseInterpolator, GestureStateMachine, GESTURES, KineticInertia,
 } from "./tracking/precision-filter.js";
+import { getHeroBlueprint, HERO_BLUEPRINT_LIST } from "./scene/blueprints.js";
+import {
+  DIAGNOSTIC_MODES, nextDiagnosticMode, caliperPoints,
+} from "./scene/diagnostic-shaders.js";
+import {
+  JarvisController, JarvisUndoStack, validateJarvisResult, localJarvisReply,
+} from "./jarvis/controller.js";
 import { StarkManipulator } from "./scene/stark-manipulator.js";
 import { StarkHUD, formatXyz } from "./ui/stark-hud.js";
 import { HologramSynth } from "./audio/hologram-synth.js";
@@ -93,6 +100,7 @@ const S = {
   modelYawBase: 0,
   modelYaw: 0,
   modelPitch: 0,
+  lastModelYaw: null,
   voice: true,
   holo: false,
   holoTint: "auto",
@@ -120,6 +128,28 @@ const S = {
   lastDetectAt: 0,
   handKeys: [],
   trackConfidence: 0,
+  diagnostic: DIAGNOSTIC_MODES.HOLOGRAM,
+  integrity: 100,
+  ar: false,
+  sliceMode: false,
+  bursts: [],
+  handLock: 0,
+  lastDiagnosticAt: 0,
+  lastTelemetryAt: 0,
+  inertia: new KineticInertia({ damping: 5.2, minVelocity: 0.05, maxVelocity: 10 }),
+  jarvis: {
+    controller: null,
+    history: new JarvisUndoStack(12),
+    transcript: "JARVIS standby",
+    level: 0,
+    listening: false,
+    speaking: false,
+    audio: null,
+    audioCtx: null,
+    analyser: null,
+    source: null,
+    levelAt: 0,
+  },
   stark: {
     on: true,
     hud: new StarkHUD(),
@@ -305,6 +335,8 @@ S.stark.manipulator = new StarkManipulator({
     onRelease: starkRelease,
     onReassemble: starkReassemble,
     onScrub: starkScrub,
+    onToss: starkToss,
+    onBimanual: starkBimanual,
   },
 });
 
@@ -1392,6 +1424,7 @@ function processHand() {
     S.smoothed = false;
     S.gesture = "none";
     S.handModel = false;
+    S.lastModelYaw = null;
     S.read = null;
     readsPool.length = 0;
     S.reads = readsPool;
@@ -1465,13 +1498,17 @@ function processHand() {
     if (starkActive()) {
       // the manipulator owns part-level transforms; do not also steer the model
       S.handModel = false;
+      S.lastModelYaw = null;
     } else {
       if (!S.handModel) {
         S.handModel = true;
         S.modelYawBase = modelGroup.rotation.y;
       }
       if (active.gesture !== "peace" && !S.dwell) {
-        S.modelYaw = (1 - lm[8].x - 0.5) * 2.6;
+        const nextYaw = (1 - lm[8].x - 0.5) * 2.6;
+        if (S.lastModelYaw !== null) S.inertia.push(nextYaw - S.lastModelYaw, 1 / 30);
+        S.lastModelYaw = nextYaw;
+        S.modelYaw = nextYaw;
         S.modelPitch = clamp((lm[8].y - 0.5) * 1.1, -0.55, 0.55);
       }
     }
@@ -1480,6 +1517,7 @@ function processHand() {
   }
 
   S.handModel = false;
+  S.lastModelYaw = null;
   const raw = landmarkToWorld(lm[8]);
   if (!S.smoothed || !S.drawing) {
     S.smooth.copy(raw);
@@ -1593,6 +1631,12 @@ function processStark(now, dt) {
   }
 
   sampleStarkHands(now);
+  if (S.sliceMode && starkLeft.present && starkLeft.gesture === "OPEN_PALM") {
+    S.slice = clamp(starkLeft.wristX / Math.max(glCanvas.clientWidth, 1), 0, 1);
+    const sliceBox = $("opt-slice");
+    if (sliceBox && !sliceBox.checked) sliceBox.checked = true;
+    syncSlice();
+  }
   starkInput.right = starkRight.present ? starkRight : null;
   starkInput.left = starkLeft.present ? starkLeft : null;
   starkInput.explode = S.explodeTarget;
@@ -1679,6 +1723,7 @@ function starkRelease(info) {
 }
 
 function starkReassemble(id) {
+  S.stark.synth.reassemble();
   S.stark.synth.materialize();
   S.stark.synth.sweep(-1);
   S.stark.selected = null;
@@ -1701,6 +1746,566 @@ function starkScrub(payload) {
     S.stark.synth.sweep(-1);
   }
 }
+
+
+/* ------------------------------------------------------ diagnostics + AR */
+
+function setDiagnosticMode(mode, announce = true) {
+  const known = Object.values(DIAGNOSTIC_MODES);
+  S.diagnostic = known.includes(mode) ? mode : DIAGNOSTIC_MODES.HOLOGRAM;
+  if (S.compiled) {
+    const info = applyDiagnostics(S.compiled, S.diagnostic, performance.now() / 1000);
+    S.integrity = info.integrity;
+  }
+  S.stark.hud.setDiagnostic(S.diagnostic, S.integrity);
+  document.querySelectorAll("#jarvis-rail [data-diag]").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.diag === S.diagnostic);
+  });
+  const stress = $("opt-stress");
+  if (stress) stress.checked = S.diagnostic === DIAGNOSTIC_MODES.STRESS_TEST;
+  const cad = $("opt-wire-cad");
+  if (cad) cad.checked = S.diagnostic === DIAGNOSTIC_MODES.WIREFRAME_CAD;
+  if (S.diagnostic !== DIAGNOSTIC_MODES.WIREFRAME_CAD) S.stark.hud.setCaliper(null);
+  if (announce) {
+    const label = S.diagnostic === DIAGNOSTIC_MODES.STRESS_TEST
+      ? "Stress-test thermal map" : S.diagnostic === DIAGNOSTIC_MODES.WIREFRAME_CAD
+        ? "Wireframe CAD calibration" : "Hologram light field";
+    toast(label, "", 1800);
+  }
+}
+
+function setAR(on, announce = true) {
+  S.ar = !!on;
+  document.body.classList.toggle("ar-passthrough", S.ar);
+  const box = $("opt-ar");
+  if (box) box.checked = S.ar;
+  $("rail-ar")?.classList.toggle("on", S.ar);
+  if (announce) toast(S.ar ? "AR room passthrough" : "AR passthrough off", "", 1800);
+}
+
+function setSliceMode(on, announce = true) {
+  S.sliceMode = !!on;
+  $("rail-slice")?.classList.toggle("on", S.sliceMode);
+  const box = $("opt-slice");
+  if (box) box.checked = S.sliceMode;
+  if (S.sliceMode) {
+    S.slice = S.slice > 0.05 && S.slice < 0.95 ? S.slice : 0.5;
+    syncSlice();
+  } else {
+    applySlice();
+  }
+  if (announce) toast(S.sliceMode ? "Laser slicer armed — left open palm scans" : "Laser slicer off", "", 2400);
+}
+
+function loadHeroBlueprint(id) {
+  const blueprint = getHeroBlueprint(id);
+  if (!blueprint) {
+    toast("No such blueprint in the Stark library", "warn", 2600);
+    return null;
+  }
+  S.stark.history.clear();
+  const compiled = loadHologram(blueprint, S.holoVfx || DEFAULT_VFX, {
+    source: "hero", announce: true, keepHistory: false,
+  });
+  if (compiled) {
+    setDiagnosticMode(S.diagnostic, false);
+    toast(`${blueprint.title} · ${compiled.parts.length} parts`, "", 2600);
+  }
+  return compiled;
+}
+
+/* ----------------------------------------------------------- JARVIS voice */
+
+function setJarvisTranscript(text, listening = false) {
+  S.jarvis.transcript = String(text || "JARVIS standby").slice(0, 120);
+  S.jarvis.listening = !!listening;
+  const live = $("jarvis-live");
+  if (live) live.textContent = S.jarvis.transcript;
+  S.stark.hud.setJarvis({
+    transcript: S.jarvis.transcript,
+    level: S.jarvis.level,
+    listening: S.jarvis.listening,
+  });
+}
+
+function jarvisSnapshot(label) {
+  const blueprint = liveBlueprint() || S.holoBlueprint;
+  if (!blueprint) return;
+  S.jarvis.history.push({
+    label,
+    blueprint: JSON.parse(JSON.stringify(blueprint)),
+    state: {
+      diagnostic: S.diagnostic,
+      explode: S.explodeTarget,
+      slice: S.slice,
+      ar: S.ar,
+      sliceMode: S.sliceMode,
+    },
+  });
+}
+
+function jarvisUndo() {
+  const entry = S.jarvis.history.undo();
+  if (!entry) {
+    undoPatch();
+    return false;
+  }
+  if (entry.blueprint) {
+    loadHologram(entry.blueprint, S.holoVfx, {
+      source: "jarvis-undo", announce: false, fly: false, reveal: false, keepHistory: true,
+    });
+  }
+  const state = entry.state || {};
+  if (state.diagnostic) setDiagnosticMode(state.diagnostic, false);
+  if (Number.isFinite(state.explode)) { S.explodeTarget = state.explode; syncExplode(); }
+  if (Number.isFinite(state.slice)) { S.slice = state.slice; syncSlice(); }
+  setAR(!!state.ar, false);
+  setSliceMode(!!state.sliceMode, false);
+  toast(entry.label ? `Undid ${entry.label}` : "JARVIS change undone", "", 2400);
+  return true;
+}
+
+function jarvisPatchActions(action) {
+  const partId = action.partId || patchContext();
+  const patch = action.patch || {};
+  const ops = [];
+  if (!partId && (patch.material || patch.scale || patch.spinSpeed)) return ops;
+  if (patch.material) ops.push({ op: "set_material", nodeId: partId, material: patch.material });
+  if (patch.scale) ops.push({ op: "transform", nodeId: partId, scale: patch.scale });
+  if (patch.spinSpeed !== undefined) {
+    ops.push({
+      op: "update_node", nodeId: partId,
+      patch: { animation: { type: "spin", axis: "y", speed: patch.spinSpeed } },
+    });
+  }
+  if (patch.removeParts) {
+    for (const id of patch.removeParts) ops.push({ op: "remove_node", nodeId: id });
+  }
+  if (patch.addParts) {
+    for (const part of patch.addParts) {
+      ops.push({
+        op: "add_node",
+        node: {
+          id: part.id, name: part.name,
+          geometry: { type: part.type, params: {} },
+          position: part.position, scale: part.scale, material: part.material,
+        },
+      });
+    }
+  }
+  return ops;
+}
+
+function applyJarvisAction(action) {
+  if (!action || !action.action) return;
+  switch (action.action) {
+    case "explode":
+      S.explodeTarget = clamp(Number(action.factor) || 0, 0, 1);
+      syncExplode();
+      S.stark.synth.explode(S.explodeTarget);
+      break;
+    case "reassemble":
+      S.explodeTarget = 0;
+      syncExplode();
+      S.stark.manipulator?.reassembleAll();
+      S.stark.synth.reassemble();
+      break;
+    case "toggle_stress_test":
+      setDiagnosticMode(action.enabled === false
+        ? DIAGNOSTIC_MODES.HOLOGRAM : DIAGNOSTIC_MODES.STRESS_TEST);
+      break;
+    case "toggle_xray_slice":
+      setSliceMode(!!action.enabled);
+      break;
+    case "isolate_part":
+      if (!S.compiled) break;
+      S.isolateRestore?.();
+      S.isolateRestore = isolatePart(S.compiled, action.partId || "all");
+      break;
+    case "rotate_to":
+      if (action.axis) {
+        modelGroup.rotation[action.axis] += THREE.MathUtils.degToRad(Number(action.degrees) || 0);
+        S.inertia.push(THREE.MathUtils.degToRad(Number(action.degrees) || 0) * 0.18, 1 / 60);
+      }
+      break;
+    case "load_blueprint":
+      loadHeroBlueprint(action.name);
+      break;
+    case "patch_part": {
+      if (!S.holoBlueprint) break;
+      const ops = jarvisPatchActions(action);
+      const patch = action.patch || {};
+      const before = liveBlueprint() || S.holoBlueprint;
+      if (patch.ringCount !== undefined) {
+        S.holoVfx = { ...(S.holoVfx || DEFAULT_VFX), particleRingCount: patch.ringCount };
+      }
+      if (patch.wireframe) setDiagnosticMode(DIAGNOSTIC_MODES.WIREFRAME_CAD, false);
+      if (!ops.length) {
+        if (patch.ringCount !== undefined) {
+          rebuildFromPatch(before, [], { label: "JARVIS ring count" });
+        }
+        break;
+      }
+      try {
+        const result = applyPatchOps(before, ops);
+        rebuildFromPatch(result.blueprint, result.affected, {
+          label: "JARVIS patch", ops: result.inverse,
+        });
+      } catch (err) {
+        toast(`JARVIS patch rejected: ${err.message}`, "err", 4200);
+      }
+      break;
+    }
+    case "undo":
+      jarvisUndo();
+      break;
+    default:
+      break;
+  }
+}
+
+function applyJarvisResult(result) {
+  if (!result) return;
+  setJarvisTranscript(result.spokenReply, false);
+  if (result.actions?.length) jarvisSnapshot(result.spokenReply);
+  for (const action of result.actions || []) applyJarvisAction(action);
+  speakJarvis(result.spokenReply);
+  toast(`JARVIS · ${result.spokenReply}`, "", 3600);
+  S.stark.hud.setTelemetry({
+    confidence: S.trackConfidence,
+    mode: S.stark.mode,
+    fps: S.fps,
+  });
+}
+
+async function playJarvisAudio(blob) {
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  S.jarvis.audio = audio;
+  S.jarvis.speaking = true;
+  try {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (Ctor) {
+      if (!S.jarvis.audioCtx) S.jarvis.audioCtx = new Ctor();
+      const ctx = S.jarvis.audioCtx;
+      if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+      const source = ctx.createMediaElementSource(audio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+      S.jarvis.source = source;
+      S.jarvis.analyser = analyser;
+    }
+  } catch {
+    /* analyser is optional; playback is not */
+  }
+  await new Promise((resolve) => {
+    audio.onended = resolve;
+    audio.onerror = resolve;
+    audio.play().catch(resolve);
+  });
+  S.jarvis.speaking = false;
+  S.jarvis.analyser = null;
+  S.jarvis.source = null;
+  URL.revokeObjectURL(url);
+}
+
+async function speakJarvis(text) {
+  const line = String(text || "").trim();
+  if (!line || !S.voice) {
+    S.jarvis.level = 0;
+    return;
+  }
+  S.jarvis.speaking = true;
+  S.jarvis.level = 0.55;
+  if (!S.key && !S.serverKeys) {
+    speech.say(line);
+    setTimeout(() => {
+      S.jarvis.speaking = false;
+      S.jarvis.level = 0;
+    }, Math.min(9000, 1200 + line.length * 55));
+    return;
+  }
+  try {
+    const res = await fetch("/api/jarvis-tts", {
+      method: "POST",
+      signal: AbortSignal.timeout(12000),
+      headers: { "Content-Type": "application/json", ...groqHeaders() },
+      body: JSON.stringify({ text: line, voice: "troy" }),
+    });
+    if (res.ok && (res.headers.get("Content-Type") || "").startsWith("audio/")) {
+      await playJarvisAudio(await res.blob());
+      return;
+    }
+  } catch {
+    /* fall through to the browser voice */
+  }
+  speech.say(line);
+  setTimeout(() => {
+    S.jarvis.speaking = false;
+    S.jarvis.level = 0;
+  }, Math.min(9000, 1200 + line.length * 55));
+}
+
+function updateJarvisContext() {
+  const controller = S.jarvis.controller;
+  if (!controller) return;
+  controller.setContext({
+    sceneSummary: patchSceneSummary(),
+    selectedPartId: patchContext(),
+    mode: S.diagnostic,
+  });
+}
+
+function submitJarvis(text) {
+  updateJarvisContext();
+  if (!S.jarvis.controller) {
+    const result = validateJarvisResult(localJarvisReply(text, {
+      selectedPartId: patchContext(),
+      sceneSummary: patchSceneSummary(),
+    }));
+    applyJarvisResult(result);
+    return Promise.resolve(result);
+  }
+  return S.jarvis.controller.submit(text);
+}
+
+
+/* -------------------------------------------------------- trash particles */
+
+function spawnShatter(position, color = "#7ffcff") {
+  const count = 46;
+  const positions = new Float32Array(count * 3);
+  const velocities = new Float32Array(count * 3);
+  for (let i = 0; i < count; i += 1) {
+    const a = Math.random() * Math.PI * 2;
+    const b = Math.acos(2 * Math.random() - 1);
+    const speed = 0.8 + Math.random() * 2.5;
+    velocities[i * 3] = Math.sin(b) * Math.cos(a) * speed;
+    velocities[i * 3 + 1] = Math.cos(b) * speed + 0.6;
+    velocities[i * 3 + 2] = Math.sin(b) * Math.sin(a) * speed;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: new THREE.Color(color), size: 0.06, transparent: true, opacity: 0.95,
+    blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
+  });
+  const points = new THREE.Points(geometry, material);
+  points.position.copy(position);
+  points.frustumCulled = false;
+  scene.add(points);
+  S.bursts.push({ points, geometry, material, velocities, life: 0.9, age: 0 });
+}
+
+function updateBursts(dt) {
+  for (let i = S.bursts.length - 1; i >= 0; i -= 1) {
+    const burst = S.bursts[i];
+    burst.age += dt;
+    const attr = burst.geometry.getAttribute("position");
+    const arr = attr.array;
+    for (let p = 0; p < arr.length; p += 3) {
+      burst.velocities[p + 1] -= 2.2 * dt;
+      arr[p] += burst.velocities[p] * dt;
+      arr[p + 1] += burst.velocities[p + 1] * dt;
+      arr[p + 2] += burst.velocities[p + 2] * dt;
+    }
+    attr.needsUpdate = true;
+    burst.material.opacity = Math.max(0, 1 - burst.age / burst.life);
+    if (burst.age >= burst.life) {
+      scene.remove(burst.points);
+      burst.geometry.dispose();
+      burst.material.dispose();
+      S.bursts.splice(i, 1);
+    }
+  }
+}
+
+function trashPart(id, velocity = null) {
+  if (!S.compiled || !S.holoBlueprint) return false;
+  const part = findPart(S.compiled, id);
+  if (!part) return false;
+  const before = liveBlueprint() || S.holoBlueprint;
+  S.stark.history.record(before, { affected: [id], label: `trash ${id}` });
+  jarvisSnapshot(`Discarded ${id}`);
+  const position = new THREE.Vector3();
+  part.holder.getWorldPosition(position);
+  spawnShatter(position, S.holoVfx?.palette?.accent || "#7ffcff");
+  const removedSprites = new Set();
+  part.holder.traverse((node) => { if (node.isSprite) removedSprites.add(node); });
+  const parent = part.holder.parent;
+  if (parent) parent.remove(part.holder);
+  disposeGroup(part.holder);
+  S.compiled.parts = S.compiled.parts.filter((p) => p.id !== id);
+  S.compiled.sprites = (S.compiled.sprites || []).filter((sprite) => !removedSprites.has(sprite));
+  S.holoBlueprint = {
+    ...S.holoBlueprint,
+    parts: (S.holoBlueprint.parts || []).filter((p) => p.id !== id)
+      .map((p) => (p.parentId === id ? { ...p, parentId: null } : p)),
+  };
+  S.stark.manipulator?.setCompiled(S.compiled);
+  S.stark.hovered = null;
+  S.stark.selected = null;
+  S.stark.callout = null;
+  S.stark.hud.setCallout(null);
+  S.stark.hud.setBeam(null);
+  S.stark.synth.trash();
+  const speed = velocity ? ` · ${Math.round(Math.hypot(velocity.x, velocity.y) / 100) / 10} u/s` : "";
+  toast(`Trashed ${id}${speed} — Z to undo`, "warn", 3200);
+  speech.say("Part discarded.");
+  setJarvisTranscript(`Part ${id.replace(/-/g, " ")} discarded.`, false);
+  return true;
+}
+
+function starkToss(id, velocity) {
+  trashPart(id, velocity);
+}
+
+function starkBimanual(value) {
+  if (!Number.isFinite(value) || value < 0.01) return;
+  S.explodeTarget = clamp(value, 0, 1);
+  syncExplode();
+  const now = performance.now();
+  if (!S.stark.lastBimanualAt || now - S.stark.lastBimanualAt > 180) {
+    S.stark.lastBimanualAt = now;
+    S.stark.synth.explode(S.explodeTarget);
+  }
+}
+
+function updateStarkTelemetry() {
+  const mode = S.diagnostic === DIAGNOSTIC_MODES.STRESS_TEST
+    ? "STRESS" : S.diagnostic === DIAGNOSTIC_MODES.WIREFRAME_CAD ? "CAD" : "HOLO";
+  const modeEl = $("stark-mode");
+  if (modeEl) modeEl.textContent = mode;
+  const integrityEl = $("stark-integrity");
+  if (integrityEl) {
+    integrityEl.textContent = `${Math.round(S.integrity)}%`;
+    integrityEl.classList.toggle("warn", S.integrity < 75 && S.integrity >= 50);
+    integrityEl.classList.toggle("hot", S.integrity < 50);
+  }
+  const fpsEl = $("stark-fps");
+  if (fpsEl) fpsEl.textContent = String(Math.round(S.fps));
+  const lockEl = $("stark-lock");
+  if (lockEl) {
+    const locked = S.handLock > 0.35;
+    lockEl.textContent = locked ? "LOCK" : "SEEK";
+    lockEl.classList.toggle("locked", locked);
+  }
+  S.stark.hud.setHandLock(S.handLock);
+  S.stark.hud.setDiagnostic(S.diagnostic, S.integrity);
+}
+
+function updateDiagnosticHud(now) {
+  if (!S.compiled) {
+    S.stark.hud.setCaliper(null);
+    return;
+  }
+  if (S.diagnostic === DIAGNOSTIC_MODES.STRESS_TEST) {
+    if (now - S.lastDiagnosticAt > 90) {
+      S.lastDiagnosticAt = now;
+      const info = applyDiagnostics(S.compiled, S.diagnostic, now / 1000);
+      S.integrity = info.integrity;
+    }
+    S.stark.hud.setCaliper(null);
+  } else if (S.diagnostic === DIAGNOSTIC_MODES.WIREFRAME_CAD) {
+    const corners = caliperPoints(S.compiled.bounds);
+    if (corners) {
+      const min = new THREE.Vector3(...corners.min).project(camera);
+      const max = new THREE.Vector3(...corners.max).project(camera);
+      const w = glCanvas.clientWidth;
+      const h = glCanvas.clientHeight;
+      S.stark.hud.setCaliper({
+        x0: (min.x * 0.5 + 0.5) * w,
+        y0: (-min.y * 0.5 + 0.5) * h,
+        x1: (max.x * 0.5 + 0.5) * w,
+        y1: (-max.y * 0.5 + 0.5) * h,
+        label: `BBOX ${corners.size.map((v) => v.toFixed(2)).join(" × ")}`,
+      });
+    }
+  } else {
+    S.stark.hud.setCaliper(null);
+  }
+}
+
+function updateJarvisLevel(now, dt) {
+  const analyser = S.jarvis.analyser;
+  if (analyser) {
+    if (!S.jarvis.levelData || S.jarvis.levelData.length !== analyser.frequencyBinCount) {
+      S.jarvis.levelData = new Uint8Array(analyser.frequencyBinCount);
+    }
+    const data = S.jarvis.levelData;
+    analyser.getByteFrequencyData(data);
+    let total = 0;
+    for (let i = 0; i < data.length; i += 1) total += data[i];
+    S.jarvis.level = damp(S.jarvis.level, clamp((total / data.length) / 120, 0.08, 1), 12, dt);
+  } else if (S.jarvis.speaking) {
+    S.jarvis.level = 0.38 + 0.28 * Math.abs(Math.sin(now / 150));
+  } else if (S.jarvis.listening) {
+    S.jarvis.level = 0.22 + 0.12 * Math.abs(Math.sin(now / 260));
+  } else {
+    S.jarvis.level = damp(S.jarvis.level, 0, 6, dt);
+  }
+  S.stark.hud.setJarvis({
+    transcript: S.jarvis.transcript,
+    level: S.jarvis.level,
+    listening: S.jarvis.listening || S.jarvis.speaking,
+  });
+}
+
+function wireJarvisUI() {
+  S.jarvis.controller = new JarvisController({
+    onResult: applyJarvisResult,
+    onState: (state) => {
+      S.jarvis.listening = !!state.listening;
+      $("btn-jarvis")?.setAttribute("aria-pressed", String(S.jarvis.listening));
+      $("btn-jarvis")?.classList.toggle("live", S.jarvis.listening);
+      const wake = $("opt-wake");
+      if (wake) wake.checked = !!S.jarvis.controller?.wake;
+      if (state.transcript) setJarvisTranscript(state.transcript, S.jarvis.listening);
+    },
+    onTranscript: (text) => setJarvisTranscript(`“${text}”`, true),
+  });
+
+  document.querySelectorAll("#jarvis-rail [data-blueprint]").forEach((btn) => {
+    btn.addEventListener("click", () => loadHeroBlueprint(btn.dataset.blueprint));
+  });
+  document.querySelectorAll("#jarvis-rail [data-diag]").forEach((btn) => {
+    btn.addEventListener("click", () => setDiagnosticMode(btn.dataset.diag));
+  });
+  $("rail-slice")?.addEventListener("click", () => setSliceMode(!S.sliceMode));
+  $("rail-ar")?.addEventListener("click", () => setAR(!S.ar));
+  $("rail-reassemble")?.addEventListener("click", () => {
+    S.explodeTarget = 0;
+    syncExplode();
+    S.stark.manipulator?.reassembleAll();
+    S.stark.synth.reassemble();
+    setJarvisTranscript("Magnetic reassembly complete.", false);
+  });
+  $("rail-record")?.addEventListener("click", () => {
+    toggleRecord();
+    $("rail-record")?.classList.toggle("rec", feed.recorder?.state === "recording");
+  });
+  $("btn-jarvis")?.addEventListener("click", () => {
+    S.stark.synth.unlock();
+    if (S.jarvis.controller) S.jarvis.controller.toggleListening();
+  });
+  $("opt-stress")?.addEventListener("change", (e) => {
+    setDiagnosticMode(e.target.checked ? DIAGNOSTIC_MODES.STRESS_TEST : DIAGNOSTIC_MODES.HOLOGRAM);
+  });
+  $("opt-wire-cad")?.addEventListener("change", (e) => {
+    setDiagnosticMode(e.target.checked ? DIAGNOSTIC_MODES.WIREFRAME_CAD : DIAGNOSTIC_MODES.HOLOGRAM);
+  });
+  $("opt-ar")?.addEventListener("change", (e) => setAR(e.target.checked));
+  $("opt-wake")?.addEventListener("change", (e) => {
+    if (!S.jarvis.controller) return;
+    if (e.target.checked) S.jarvis.controller.startListening({ wake: true });
+    else S.jarvis.controller.stopListening();
+  });
+}
+
+
+
 
 function runRadialAction(action) {
   if (action === "isolate") {
@@ -1860,11 +2465,31 @@ function drawHud() {
     hud.fillText("raise a hand — pinch draws · peace orbits · point at a side button to undo", w / 2, h - 150);
   }
 
+  if (S.mode === "hand" && S.reads?.length && S.generated) {
+    const r = videoRect();
+    const tips = [];
+    for (let i = 0; i < S.reads.length; i += 1) {
+      const lm = S.reads[i].lm;
+      if (!lm) continue;
+      const project = (index, label, color) => {
+        const px = r.x + (1 - lm[index].x) * r.w;
+        const py = r.y + lm[index].y * r.h;
+        tips.push({ x: px, y: py, label, color });
+      };
+      project(4, "THUMB", "rgba(255, 230, 109, 0.9)");
+      project(8, "INDEX", "rgba(125, 249, 255, 0.9)");
+    }
+    S.stark.hud.setFingertips(tips);
+  } else {
+    S.stark.hud.setFingertips([]);
+  }
+
   if (S.stark.on && S.holo && S.generated) {
     telemetryInput.confidence = S.trackConfidence;
     telemetryInput.mode = S.stark.mode;
     telemetryInput.fps = S.fps;
     S.stark.hud.setTelemetry(telemetryInput);
+    S.stark.hud.setDiagnostic(S.diagnostic, S.integrity);
     S.stark.hud.draw(hud, w, h, performance.now());
   }
 }
@@ -2320,6 +2945,8 @@ function loadHologram(blueprint, vfx, {
 
   if (!keepHistory) S.stark.history.clear();
   S.stark.manipulator?.setCompiled(compiled);
+  S.inertia.reset();
+  setDiagnosticMode(S.diagnostic, false);
   S.stark.hovered = null;
   S.stark.selected = null;
   S.stark.callout = null;
@@ -2979,6 +3606,7 @@ function animate(now) {
     $("chip-fps").innerHTML = `<b>${S.fps}</b> fps`;
     $("chip-hand").classList.toggle("on", !!S.hand);
     $("chip-hand").classList.toggle("live", !!S.hand);
+    S.handLock = S.hand ? clamp(0.45 + S.trackConfidence * 0.55, 0, 1) : 0;
     qualityTick += 1;
     if (S.holo && qualityTick % 4 === 0) adaptQuality();
     if (feed.recorder?.state === "recording") {
@@ -2992,6 +3620,9 @@ function animate(now) {
     if (handDriving) {
       modelGroup.rotation.y = damp(modelGroup.rotation.y, S.modelYawBase + S.modelYaw, 9, dt);
       modelGroup.rotation.x = damp(modelGroup.rotation.x, S.modelPitch, 9, dt);
+    }
+    if (!handDriving && S.inertia.active) {
+      modelGroup.rotation.y += S.inertia.step(dt);
     }
     if (!handDriving && S.autoRotate && anim.type !== "none") {
       const speed = anim.speed ?? 1;
@@ -3026,6 +3657,14 @@ function animate(now) {
         if (t >= 1) S.revealing = false;
       }
     }
+  }
+
+  updateBursts(dt);
+  updateDiagnosticHud(now);
+  updateJarvisLevel(now, dt);
+  if (now - S.lastTelemetryAt > 150) {
+    S.lastTelemetryAt = now;
+    updateStarkTelemetry();
   }
 
   if (S.dust) {
@@ -3596,6 +4235,14 @@ $("btn-demo").addEventListener("click", () => {
 document.addEventListener("keydown", (e) => {
   if (e.target instanceof Element && e.target.matches("input, textarea, select")) return;
   const k = String(e.key || "").toLowerCase();
+  if (k === " " || k === "spacebar") {
+    if (S.generated && S.holo) {
+      e.preventDefault();
+      S.stark.synth.unlock();
+      S.jarvis.controller?.toggleListening();
+    }
+    return;
+  }
   const toolIndex = "12345678".indexOf(k);
   if (toolIndex >= 0) setTool(TOOLS[toolIndex].id, false);
   else if (k === "c") clearStrokes();
@@ -3615,8 +4262,10 @@ document.addEventListener("keydown", (e) => {
   else if (k === "r") {
     if (S.generated && S.holo) {
       const count = S.stark.manipulator?.reassembleAll() || 0;
-      if (count) starkReassemble("all");
-      else toast("Nothing is extracted", "", 1600);
+      if (count) {
+        S.stark.synth.reassemble();
+        starkReassemble("all");
+      } else toast("Nothing is extracted", "", 1600);
     }
   }
   else if (k === "escape") {
@@ -3770,6 +4419,8 @@ async function boot() {
   if (q.has("demo")) loadDemoHologram();
   applyQuality();
   updatePerfNote();
+  wireJarvisUI();
+  setDiagnosticMode(S.diagnostic, false);
   requestAnimationFrame(animate);
   loadSketch();
   if (new URLSearchParams(location.search).has("debug")) {
@@ -3778,6 +4429,8 @@ async function boot() {
       setHolo, setBloom, startFeed, stopFeed, toggleRecord, feed, bloom, renderer,
       loadHologram, loadDemoHologram, applyAction, sendCommand, setExplode, applySlice,
       requestPatch, undoPatch, captureVoiceEdit, runRadialAction, starkReassemble,
+      submitJarvis, setDiagnosticMode, loadHeroBlueprint, setAR, setSliceMode, trashPart,
+      jarvisUndo, applyJarvisResult, localJarvisReply, validateJarvisResult,
     };
   }
   try {

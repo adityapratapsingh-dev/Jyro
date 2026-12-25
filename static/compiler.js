@@ -5,8 +5,10 @@
 import * as THREE from "three";
 import {
   createHologramMaterial, applyVfx, isHologramMaterial, setHologramHover, setHologramFlash,
+  setHologramDiagnostics,
 } from "./hologram.js";
 import { MATERIALS } from "./patch-apply.js";
+import { DIAGNOSTIC_MODES, stressForPart, integrityPercent } from "./scene/diagnostic-shaders.js";
 
 export const MAX_PARTS = 48;
 export const MAX_TELEMETRY = 8;
@@ -533,6 +535,36 @@ export function animateMaterialize(compiled, now) {
 export function clearMaterialize(compiled) {
   for (const entry of compiled?.materializing || []) setHologramFlash(entry.material, 0, 0);
   if (compiled) compiled.materializing = [];
+}
+
+const DIAGNOSTIC_INDEX = {
+  [DIAGNOSTIC_MODES.HOLOGRAM]: 0,
+  [DIAGNOSTIC_MODES.STRESS_TEST]: 1,
+  [DIAGNOSTIC_MODES.WIREFRAME_CAD]: 2,
+};
+
+/* Push a diagnostic mode onto every part. Stress is recomputed from the
+   current animation time, so the thermal map moves without a rebuild. */
+export function applyDiagnostics(compiled, mode = DIAGNOSTIC_MODES.HOLOGRAM, seconds = 0) {
+  if (!compiled) return { integrity: 100, stresses: [] };
+  const index = DIAGNOSTIC_INDEX[mode] ?? 0;
+  compiled.diagnosticMode = mode;
+  const stresses = [];
+  for (const part of compiled.parts) {
+    const stress = index === 1 ? stressForPart(part, seconds, { active: compiled.explodeAmount || 0 }) : 0;
+    stresses.push(stress);
+    setHologramDiagnostics(part.material, index, stress);
+    if (part.edges?.material) {
+      part.edges.material.opacity = index === 2
+        ? 1
+        : index === 1
+          ? 0.5 + stress * 0.45
+          : compiled.vfx.wireframeOpacity;
+      part.edges.material.color.set(index === 1 ? "#ffb347" : compiled.vfx.palette.accent);
+    }
+  }
+  compiled.integrity = integrityPercent(stresses);
+  return { integrity: compiled.integrity, stresses };
 }
 
 export function setPalette(compiled, palette, preset) {

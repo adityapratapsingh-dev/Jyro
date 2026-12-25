@@ -257,6 +257,208 @@ export class GestureStateMachine {
   }
 }
 
+/* ------------------------------------------------------------------ kinetics */
+
+/* Angular/linear momentum for a flick. `push` samples a delta (radians or
+   scene units) at a frame time; `step` integrates while damping the velocity.
+   The value is a reusable scalar so the render loop never allocates. */
+export class KineticInertia {
+  constructor({ damping = 5.5, minVelocity = 0.04, maxVelocity = 14 } = {}) {
+    this.damping = Math.max(0.1, finite(damping, 5.5));
+    this.minVelocity = Math.max(0, finite(minVelocity, 0.04));
+    this.maxVelocity = Math.max(this.minVelocity, finite(maxVelocity, 14));
+    this.reset();
+  }
+
+  reset() {
+    this.value = 0;
+    this.velocity = 0;
+    this.lastDelta = 0;
+    return this;
+  }
+
+  /* Feed the movement since the previous sample. A fast final sample is a
+     flick; a slow one leaves only a little residual momentum. */
+  push(delta, dt) {
+    const step = clamp(finite(dt, 1 / 60), 1e-3, 0.25);
+    const d = finite(delta, 0);
+    this.lastDelta = d;
+    this.value += d;
+    const speed = d / step;
+    if (Math.abs(speed) > Math.abs(this.velocity)) {
+      this.velocity = clamp(speed, -this.maxVelocity, this.maxVelocity);
+    }
+    return this.value;
+  }
+
+  step(dt) {
+    const step = clamp(finite(dt, 1 / 60), 1e-3, 0.25);
+    this.velocity *= Math.exp(-this.damping * step);
+    if (Math.abs(this.velocity) < this.minVelocity) {
+      this.velocity = 0;
+      return this.value;
+    }
+    this.value += this.velocity * step;
+    return this.value;
+  }
+
+  get active() {
+    return Math.abs(this.velocity) >= this.minVelocity;
+  }
+}
+
+/* Semi-implicit critically-damped spring with a small, tunable overshoot. */
+export class Spring {
+  constructor({ stiffness = 110, dampingRatio = 0.84, mass = 1 } = {}) {
+    this.stiffness = Math.max(0.01, finite(stiffness, 110));
+    this.dampingRatio = clamp(finite(dampingRatio, 0.84), 0.2, 2);
+    this.mass = Math.max(0.01, finite(mass, 1));
+    this.value = 0;
+    this.velocity = 0;
+    this.target = 0;
+  }
+
+  set(value, velocity = 0) {
+    this.value = finite(value, 0);
+    this.velocity = finite(velocity, 0);
+    this.target = this.value;
+    return this.value;
+  }
+
+  step(target, dt) {
+    const step = clamp(finite(dt, 1 / 60), 1e-3, 0.1);
+    const goal = finite(target, 0);
+    this.target = goal;
+    const damping = 2 * Math.sqrt(this.stiffness * this.mass) * this.dampingRatio;
+    const accel = (this.stiffness * (goal - this.value) - damping * this.velocity) / this.mass;
+    this.velocity += accel * step;
+    this.value += this.velocity * step;
+    return this.value;
+  }
+
+  get settled() {
+    return Math.abs(this.velocity) < 0.002 && Math.abs(this.value - this.target) < 0.002;
+  }
+}
+
+export class Spring3D {
+  constructor(options = {}) {
+    this.x = new Spring(options);
+    this.y = new Spring(options);
+    this.z = new Spring(options);
+    this.value = [0, 0, 0];
+  }
+
+  set(position, velocity) {
+    this.x.set(position?.[0], velocity?.[0]);
+    this.y.set(position?.[1], velocity?.[1]);
+    this.z.set(position?.[2], velocity?.[2]);
+    this.value[0] = this.x.value;
+    this.value[1] = this.y.value;
+    this.value[2] = this.z.value;
+    return this.value;
+  }
+
+  step(target, dt) {
+    this.value[0] = this.x.step(target?.[0], dt);
+    this.value[1] = this.y.step(target?.[1], dt);
+    this.value[2] = this.z.step(target?.[2], dt);
+    return this.value;
+  }
+
+  get settled() {
+    return this.x.settled && this.y.settled && this.z.settled;
+  }
+}
+
+/* Short-window velocity tracker used by the Trash Toss gesture. Coordinates
+   are screen-space: +y is down, +x is right. */
+export class TossDetector {
+  constructor({ threshold = 1.6, downward = 0.9, outward = 0.8, windowMs = 160 } = {}) {
+    this.threshold = Math.max(0, finite(threshold, 1.6));
+    this.downward = Math.max(0, finite(downward, 0.9));
+    this.outward = Math.max(0, finite(outward, 0.8));
+    this.windowMs = Math.max(16, finite(windowMs, 160));
+    this.history = [];
+  }
+
+  reset() {
+    this.history.length = 0;
+  }
+
+  push(point, now) {
+    if (!point) return this.velocity(now);
+    this.history.push({
+      x: finite(point.x), y: finite(point.y), z: finite(point.z), at: finite(now, 0),
+    });
+    const cutoff = finite(now, 0) - this.windowMs;
+    while (this.history.length > 2 && this.history[0].at < cutoff) this.history.shift();
+    return this.velocity(now);
+  }
+
+  velocity(now = 0) {
+    if (this.history.length < 2) return { x: 0, y: 0, z: 0, speed: 0 };
+    const first = this.history[0];
+    const last = this.history[this.history.length - 1];
+    const span = Math.max(1, finite(now, last.at) - first.at);
+    const x = ((last.x - first.x) / span) * 1000;
+    const y = ((last.y - first.y) / span) * 1000;
+    const z = ((last.z - first.z) / span) * 1000;
+    return { x, y, z, speed: Math.hypot(x, y, z) };
+  }
+
+  /* A toss is a fast downward flick, or a fast outward flick from `center`. */
+  isToss({ now = 0, center = null } = {}) {
+    const v = this.velocity(now);
+    if (v.speed < this.threshold) return false;
+    if (v.y >= this.downward) return true;
+    if (!center) return false;
+    const last = this.history[this.history.length - 1];
+    if (!last) return false;
+    const rx = last.x - finite(center.x);
+    const ry = last.y - finite(center.y);
+    const radial = Math.hypot(rx, ry);
+    if (radial < 1e-3) return false;
+    return (v.x * rx + v.y * ry) / radial >= this.outward;
+  }
+}
+
+/* Two-hand pinch spread -> explode factor. The span is calibrated when the
+   second pinch lands, so hands of different sizes start at zero. */
+export class BimanualExplode {
+  constructor({ minSpan = 0.08, maxSpan = 0.55, releaseSlack = 0.03 } = {}) {
+    this.minSpan = Math.max(0.01, finite(minSpan, 0.08));
+    this.maxSpan = Math.max(this.minSpan + 0.01, finite(maxSpan, 0.55));
+    this.releaseSlack = Math.max(0, finite(releaseSlack, 0.03));
+    this.reset();
+  }
+
+  reset() {
+    this.active = false;
+    this.startSpan = 0;
+    this.value = 0;
+    return this;
+  }
+
+  update(left, right, now = 0) {
+    const both = left && right;
+    const span = both ? distance(left, right) : 0;
+    if (!both || span < this.minSpan) {
+      this.active = false;
+      return this.value;
+    }
+    if (!this.active) {
+      this.active = true;
+      this.startSpan = span;
+      this.value = 0;
+      return this.value;
+    }
+    const travel = span - this.startSpan;
+    this.value = clamp(travel / (this.maxSpan - this.minSpan), 0, 1);
+    return this.value;
+  }
+}
+
 function createPose() {
   return Array.from({ length: LANDMARK_COUNT }, () => ({ x: 0, y: 0, z: 0 }));
 }

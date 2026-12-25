@@ -12,6 +12,7 @@ const vertexShader = /* glsl */ `
 uniform float uTime;
 uniform float uGlitch;
 uniform float uReveal;
+uniform float uStress;
 uniform float uHandActive;
 uniform float uHandRadius;
 uniform vec3 uHandPoints[MAX_HAND];
@@ -83,6 +84,8 @@ uniform float uSliceY;
 uniform float uHover;
 uniform float uFlash;
 uniform float uFlashY;
+uniform float uDiagMode;
+uniform float uStress;
 
 varying vec3 vNormalV;
 varying vec3 vViewDir;
@@ -119,6 +122,25 @@ void main() {
   color += uAccent * vContact * 1.2;
   color += uAccent * hoverGlow * 0.9;
   color += uAccent * flashBand * 1.6;
+
+  // STRESS_TEST: thermal load ramps from cyan through amber to crimson.
+  if (uDiagMode > 0.5 && uDiagMode < 1.5) {
+    float thermal = clamp(uStress + 0.07 * sin(uTime * 7.0 + vWorld.y * 9.0), 0.0, 1.0);
+    vec3 warning = mix(vec3(1.0, 0.62, 0.16), vec3(1.0, 0.10, 0.24), smoothstep(0.55, 1.0, thermal));
+    color = mix(color, warning, 0.52 + thermal * 0.38);
+    color += warning * thermal * 0.35;
+    alpha = max(alpha, 0.10 + thermal * 0.22);
+  }
+
+  // WIREFRAME_CAD: crisp vector grid and construction lines, almost no fill.
+  if (uDiagMode > 1.5) {
+    vec3 cell = abs(fract(vWorld * 5.0) - 0.5);
+    float line = smoothstep(0.455, 0.5, max(max(cell.x, cell.y), cell.z));
+    float axis = smoothstep(0.485, 0.5, max(cell.x, max(cell.y, cell.z)));
+    color = mix(vec3(0.01, 0.05, 0.07), uAccent, line * 0.8 + axis * 0.2);
+    color += uAccent * fresnel * 0.55;
+    alpha = (0.035 + line * 0.42 + axis * 0.22 + fresnel * 0.28) * uOpacity;
+  }
 
   gl_FragColor = vec4(color, clamp(alpha, 0.0, 1.0));
 }
@@ -178,6 +200,8 @@ export function createHologramMaterial({
       uHover: { value: 0 },
       uFlash: { value: 0 },
       uFlashY: { value: 0 },
+      uDiagMode: { value: 0 },
+      uStress: { value: 0 },
     },
     vertexShader,
     fragmentShader,
@@ -258,10 +282,19 @@ export function setHologramFlash(material, amount, worldY = 0) {
   material.uniforms.uFlashY.value = Number.isFinite(worldY) ? worldY : 0;
 }
 
+/* Per-material diagnostic state. Mode is 0 hologram, 1 stress, 2 wireframe. */
+export function setHologramDiagnostics(material, mode = 0, stress = 0) {
+  if (!isHologramMaterial(material)) return;
+  material.uniforms.uDiagMode.value = clampNumber(mode, 0, 2);
+  material.uniforms.uStress.value = clampNumber(stress, 0, 1);
+}
+
 export function setHologramTint(material, color, mix = 1) {
   if (!isHologramMaterial(material) || !color) return;
   material.uniforms.uRim.value.lerp(new THREE.Color(color), Math.min(1, Math.max(0, mix)));
 }
+
+const clampNumber = (value, lo, hi) => Math.min(hi, Math.max(lo, Number(value) || 0));
 
 export function isHologramMaterial(material) {
   return !!material && material.isShaderMaterial && "uRim" in (material.uniforms || {});

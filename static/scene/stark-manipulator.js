@@ -11,6 +11,7 @@ import {
   GRID_STEP, ANGLE_STEP_DEG, snapTo, snapAngle, scrubValue, damp,
   palmRoll, angleDelta,
 } from "./manip-math.js";
+import { Spring3D, TossDetector, BimanualExplode } from "../tracking/precision-filter.js";
 
 const BOUND = 18;
 const DOUBLE_PINCH_MS = 460;
@@ -50,6 +51,9 @@ export class StarkManipulator {
     this.scrub = null;
     this.lastScrubValue = -1;
     this.lastRayAt = 0;
+    this.toss = new TossDetector({ threshold: 1.8, downward: 0.75, outward: 0.85 });
+    this.bimanual = new BimanualExplode();
+    this.wasBothFist = false;
 
     this.info = {
       id: "", name: "", role: "", material: null,
@@ -87,6 +91,9 @@ export class StarkManipulator {
     this.wasPinching = false;
     this.lastReleaseAt = 0;
     this.lastReleaseId = null;
+    this.toss.reset();
+    this.bimanual.reset();
+    this.wasBothFist = false;
     this.state.hover = null;
     this.state.selected = null;
     this.state.reticle = null;
@@ -215,13 +222,15 @@ export class StarkManipulator {
     };
     this.selectedId = part.id;
     this.extracted.add(part.id);
+    this.toss.reset();
     this._measure(part);
     this.callbacks.onGrab?.(this._fillInfo(part));
   }
 
-  _moveGrab(right) {
+  _moveGrab(right, now = 0) {
     const grab = this.grab;
     if (!grab) return;
+    this.toss.push({ x: right.screenX, y: right.screenY, z: 0 }, now);
     this._rayAt(right.screenX, right.screenY);
     const hit = this.raycaster.ray.intersectPlane(this.plane, this.pointer);
     if (!hit) return;
@@ -255,8 +264,19 @@ export class StarkManipulator {
     if (!grab) return;
     const data = grab.part.holder.userData;
     const info = this._fillInfo(grab.part);
+    const velocity = this.toss.velocity(now);
+    const center = { x: this.canvas.clientWidth / 2, y: this.canvas.clientHeight / 2 };
+    const tossed = grab.moved > 0.06 && this.toss.isToss({ now, center });
     this.lastReleaseAt = now;
     this.lastReleaseId = grab.part.id;
+    if (tossed && this.callbacks.onToss) {
+      data.manipulated = false;
+      this.extracted.delete(grab.part.id);
+      this.grab = null;
+      this.toss.reset();
+      this.callbacks.onToss(grab.part.id, velocity);
+      return;
+    }
     if (grab.moved < 0.03) {
       data.manipulated = false;
       this.extracted.delete(grab.part.id);
@@ -265,6 +285,7 @@ export class StarkManipulator {
       grab.part.holder.scale.copy(data.baseScale);
     }
     this.grab = null;
+    this.toss.reset();
     this.callbacks.onRelease?.(info);
   }
 
@@ -277,9 +298,12 @@ export class StarkManipulator {
     if (!this.returning.some((entry) => entry.part === part)) {
       this.returning.push({
         part,
-        position: part.holder.position.clone(),
-        rotation: part.holder.rotation.clone(),
-        scale: part.holder.scale.clone(),
+        positionSpring: new Spring3D({ stiffness: 125, dampingRatio: 0.82, mass: 1 })
+          .set([part.holder.position.x, part.holder.position.y, part.holder.position.z]),
+        rotationSpring: new Spring3D({ stiffness: 145, dampingRatio: 0.86, mass: 1 })
+          .set([part.holder.rotation.x, part.holder.rotation.y, part.holder.rotation.z]),
+        scaleSpring: new Spring3D({ stiffness: 150, dampingRatio: 0.88, mass: 1 })
+          .set([part.holder.scale.x, part.holder.scale.y, part.holder.scale.z]),
       });
     }
     this.extracted.delete(nodeId);
@@ -304,20 +328,19 @@ export class StarkManipulator {
       const entry = this.returning[i];
       const holder = entry.part.holder;
       const data = holder.userData;
-      holder.position.x = damp(holder.position.x, data.basePosition.x, 8, dt);
-      holder.position.y = damp(holder.position.y, data.basePosition.y, 8, dt);
-      holder.position.z = damp(holder.position.z, data.basePosition.z, 8, dt);
-      holder.rotation.x = damp(holder.rotation.x, data.baseRotation.x, 8, dt);
-      holder.rotation.y = damp(holder.rotation.y, data.baseRotation.y, 8, dt);
-      holder.rotation.z = damp(holder.rotation.z, data.baseRotation.z, 8, dt);
-      holder.scale.x = damp(holder.scale.x, data.baseScale.x, 8, dt);
-      holder.scale.y = damp(holder.scale.y, data.baseScale.y, 8, dt);
-      holder.scale.z = damp(holder.scale.z, data.baseScale.z, 8, dt);
-      const close = holder.position.distanceToSquared(data.basePosition) < 1e-5
-        && Math.abs(holder.rotation.x - data.baseRotation.x) < 1e-3
-        && Math.abs(holder.rotation.y - data.baseRotation.y) < 1e-3
-        && Math.abs(holder.rotation.z - data.baseRotation.z) < 1e-3;
-      if (close) {
+      const p = entry.positionSpring.step(
+        [data.basePosition.x, data.basePosition.y, data.basePosition.z], dt
+      );
+      const r = entry.rotationSpring.step(
+        [data.baseRotation.x, data.baseRotation.y, data.baseRotation.z], dt
+      );
+      const s = entry.scaleSpring.step(
+        [data.baseScale.x, data.baseScale.y, data.baseScale.z], dt
+      );
+      holder.position.set(p[0], p[1], p[2]);
+      holder.rotation.set(r[0], r[1], r[2], "YXZ");
+      holder.scale.set(s[0], s[1], s[2]);
+      if (entry.positionSpring.settled && entry.rotationSpring.settled && entry.scaleSpring.settled) {
         holder.position.copy(data.basePosition);
         holder.rotation.copy(data.baseRotation);
         holder.scale.copy(data.baseScale);
@@ -409,8 +432,24 @@ export class StarkManipulator {
     this.wasPinching = pinching;
 
     if (this.grab) {
-      if (pinching && right) this._moveGrab(right);
+      if (pinching && right) this._moveGrab(right, now);
       else this._endGrab(now);
+    }
+
+    const bothFist = right?.gesture === "FIST" && left?.gesture === "FIST";
+    if (bothFist && !this.wasBothFist) this.reassembleAll();
+    this.wasBothFist = bothFist;
+
+    const bothPinch = right?.gesture === "PINCH_GRAB" && left?.gesture === "PINCH_GRAB";
+    if (bothPinch && !this.grab && !this.hoverId) {
+      const span = this.bimanual.update(
+        { x: right.wristX, y: right.wristY },
+        { x: left.wristX, y: left.wristY },
+        now
+      );
+      this.callbacks.onBimanual?.(span);
+    } else {
+      this.bimanual.reset();
     }
 
     if (!this.grab && right && (right.gesture === "POINT" || right.gesture === "PINCH_GRAB")) {
