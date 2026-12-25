@@ -67,6 +67,9 @@
   <span class="chip" id="chip-hand"><i></i>hand</span>
   <span class="chip" id="chip-gest">palm</span>
   <span class="chip" id="chip-fps"><b>0</b> fps</span>
+  <button class="icon-btn" id="btn-jarvis" title="JARVIS push-to-talk (Space)" aria-label="JARVIS push-to-talk" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 16 0"/><path d="M6.5 12a5.5 5.5 0 0 1 11 0"/><path d="M9 12a3 3 0 0 1 6 0"/><circle cx="12" cy="12" r="1.2"/></svg>
+  </button>
   <button class="icon-btn" id="btn-mic" title="Voice edit (V)" aria-label="Voice edit" aria-pressed="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3Z"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/><path d="M8.5 21h7"/></svg>
   </button>
@@ -77,6 +80,36 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.1 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09A1.7 1.7 0 0 0 20.96 10H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
   </button>
 </div>
+
+<div id="stark-telemetry" aria-live="polite">
+  <span class="t-label">MODE</span><b id="stark-mode">HOLO</b>
+  <span class="t-label">INTEGRITY</span><b id="stark-integrity">100%</b>
+  <span class="t-label">FPS</span><b id="stark-fps">0</b>
+  <span class="t-label">LOCK</span><b id="stark-lock">SEEK</b>
+</div>
+
+<aside id="jarvis-rail" aria-label="JARVIS lab rail">
+  <div class="rail-group">
+    <span class="rail-title">BLUEPRINTS</span>
+    <button class="rail-btn" data-blueprint="reactor">MK-85 ARC</button>
+    <button class="rail-btn" data-blueprint="turbofan">TURBOFAN</button>
+    <button class="rail-btn" data-blueprint="gauntlet">GAUNTLET</button>
+  </div>
+  <div class="rail-group">
+    <span class="rail-title">MODES</span>
+    <button class="rail-btn on" data-diag="HOLOGRAM">HOLO</button>
+    <button class="rail-btn" data-diag="STRESS_TEST">STRESS</button>
+    <button class="rail-btn" data-diag="WIREFRAME_CAD">CAD</button>
+    <button class="rail-btn" id="rail-slice" data-toggle="slice">SLICE</button>
+    <button class="rail-btn" id="rail-ar" data-toggle="ar">AR</button>
+  </div>
+  <div class="rail-group">
+    <span class="rail-title">SYSTEM</span>
+    <button class="rail-btn" id="rail-reassemble">REASSEMBLE</button>
+    <button class="rail-btn" id="rail-record">RECORD</button>
+  </div>
+  <p class="rail-hint">SPACE · PTT<br />“JARVIS …” · WAKE</p>
+</aside>
 
 <aside id="panel" hidden>
   <div class="panel-head">
@@ -187,6 +220,22 @@
     <span>Stark hand CAD (bimanual part isolation)</span>
   </label>
   <label class="switch">
+    <input type="checkbox" id="opt-stress" />
+    <span>Stress-test thermal diagnostics</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-wire-cad" />
+    <span>Wireframe CAD calibration</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-ar" />
+    <span>AR room passthrough</span>
+  </label>
+  <label class="switch">
+    <input type="checkbox" id="opt-wake" />
+    <span>Always listening for “Jarvis”</span>
+  </label>
+  <label class="switch">
     <input type="checkbox" id="opt-audio" checked />
     <span>Hologram audio feedback</span>
   </label>
@@ -260,6 +309,7 @@
   <div><span class="gest">stark</span> right point hovers · right pinch pulls a part · double-pinch reassembles</div>
   <div><span class="gest">clutch</span> left pinch = precision · left two-finger drag = explode / slice</div>
   <div><span class="gest">speak</span> V or the mic button: “make this core amber”</div>
+  <div><span class="gest">jarvis</span> Space push-to-talk, or say “Jarvis, explode sixty percent”</div>
   <div><span class="gest">keys</span> 1-8 tools · C clear · Z undo · Y redo · G generate · P photo · V voice edit · R reassemble</div>
 </div>
 

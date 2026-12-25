@@ -82,6 +82,12 @@ export class StarkHUD {
     this.reticle = null;
     this.scrub = null;
     this.beam = null;
+    this.caliper = null;
+    this.fingertips = [];
+    this.diagnostic = "HOLOGRAM";
+    this.integrity = 100;
+    this.handLock = 0;
+    this.jarvis = { transcript: "JARVIS standby", level: 0, listening: false };
     this.menu = {
       open: false,
       wristX: 0,
@@ -132,6 +138,30 @@ export class StarkHUD {
 
   setScrub(info) {
     this.scrub = info || null;
+  }
+
+  setDiagnostic(mode, integrity = 100) {
+    this.diagnostic = String(mode || "HOLOGRAM");
+    this.integrity = Math.round(clamp(finite(integrity, 100), 0, 100));
+  }
+
+  setHandLock(value) {
+    this.handLock = clamp(finite(value), 0, 1);
+  }
+
+  setCaliper(info) {
+    this.caliper = info || null;
+  }
+
+  setFingertips(points) {
+    this.fingertips = Array.isArray(points) ? points : [];
+  }
+
+  setJarvis({ transcript = "", level = 0, listening = false } = {}) {
+    const next = String(transcript || "JARVIS standby").slice(0, 120);
+    if (next !== this.jarvis.transcript) this.jarvis.transcript = next;
+    this.jarvis.level = clamp(finite(level), 0, 1);
+    this.jarvis.listening = !!listening;
   }
 
   closeMenu() {
@@ -202,8 +232,11 @@ export class StarkHUD {
     if (this.beam) this._drawBeam(ctx);
     if (this.callout) this._drawCallout(ctx);
     if (this.reticle) this._drawReticle(ctx, now);
+    if (this.fingertips.length) this._drawFingertips(ctx, now);
+    if (this.caliper) this._drawCaliper(ctx);
     if (this.scrub) this._drawScrub(ctx, width);
     if (this.menu.open) this._drawRadial(ctx);
+    this._drawJarvis(ctx, width, ctx.canvas.clientHeight, now);
     ctx.restore();
   }
 
@@ -328,6 +361,90 @@ export class StarkHUD {
       ctx.textAlign = "left";
       ctx.fillText(r.snap, 12, -r.radius - 10);
     }
+    ctx.restore();
+  }
+
+  _drawFingertips(ctx, now) {
+    for (let i = 0; i < this.fingertips.length; i += 1) {
+      const point = this.fingertips[i];
+      if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
+      const pulse = 0.65 + 0.25 * Math.sin(now / 240 + i);
+      ctx.save();
+      ctx.translate(point.x, point.y);
+      ctx.strokeStyle = point.color || HUD_ACCENT;
+      ctx.globalAlpha = pulse;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(0, 0, 13, 0, Math.PI * 2);
+      ctx.stroke();
+      for (let k = 0; k < 4; k += 1) {
+        const a = (k / 4) * Math.PI * 2 + now / 900;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * 16, Math.sin(a) * 16);
+        ctx.lineTo(Math.cos(a) * 21, Math.sin(a) * 21);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 0.9;
+      ctx.font = "600 8px 'JetBrains Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.fillStyle = point.color || HUD_ACCENT;
+      ctx.fillText(point.label || "", 0, -23);
+      ctx.restore();
+    }
+  }
+
+  _drawCaliper(ctx) {
+    const c = this.caliper;
+    const x0 = Math.min(c.x0, c.x1);
+    const y0 = Math.min(c.y0, c.y1);
+    const x1 = Math.max(c.x0, c.x1);
+    const y1 = Math.max(c.y0, c.y1);
+    const tick = 9;
+    ctx.save();
+    ctx.strokeStyle = "rgba(127, 252, 255, 0.65)";
+    ctx.lineWidth = 1;
+    const corners = [[x0, y0, 1, 1], [x1, y0, -1, 1], [x0, y1, 1, -1], [x1, y1, -1, -1]];
+    for (const [x, y, sx, sy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(x + sx * tick, y);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x, y + sy * tick);
+      ctx.stroke();
+    }
+    ctx.font = "600 9px 'JetBrains Mono', monospace";
+    ctx.textAlign = "left";
+    ctx.fillStyle = HUD_DIM;
+    if (c.label) ctx.fillText(c.label, x0, y0 - 8);
+    ctx.restore();
+  }
+
+  _drawJarvis(ctx, width, height, now) {
+    const y = Math.max(150, height - 224);
+    const w = Math.min(360, width * 0.46);
+    const x = width / 2;
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+    ctx.fillStyle = this.jarvis.listening ? HUD_ACCENT : HUD_DIM;
+    ctx.fillText((this.jarvis.transcript || "JARVIS standby").toUpperCase(), x, y - 14);
+
+    const bars = 18;
+    const gap = 3;
+    const barW = 2.2;
+    const total = bars * (barW + gap);
+    const level = Math.max(0.08, this.jarvis.level);
+    for (let i = 0; i < bars; i += 1) {
+      const phase = Math.sin(now / 150 + i * 0.7) * 0.5 + 0.5;
+      const envelope = 0.35 + 0.65 * Math.sin((i / (bars - 1)) * Math.PI);
+      const h = 2 + level * 18 * phase * envelope;
+      ctx.fillStyle = i === Math.floor(bars / 2) ? HUD_ACCENT : "rgba(127, 252, 255, 0.44)";
+      ctx.fillRect(x - total / 2 + i * (barW + gap), y + 10 - h, barW, h);
+    }
+    ctx.strokeStyle = "rgba(127, 252, 255, 0.18)";
+    ctx.beginPath();
+    ctx.moveTo(x - w / 2, y + 16);
+    ctx.lineTo(x + w / 2, y + 16);
+    ctx.stroke();
     ctx.restore();
   }
 

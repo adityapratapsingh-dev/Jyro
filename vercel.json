@@ -63,6 +63,26 @@
     {
       "source": "/audio/hologram-synth.js",
       "destination": "/static/audio/hologram-synth.js"
+    },
+    {
+      "source": "/scene/blueprints.js",
+      "destination": "/static/scene/blueprints.js"
+    },
+    {
+      "source": "/scene/diagnostic-shaders.js",
+      "destination": "/static/scene/diagnostic-shaders.js"
+    },
+    {
+      "source": "/tracking/stark-engine.js",
+      "destination": "/static/tracking/stark-engine.js"
+    },
+    {
+      "source": "/jarvis/controller.js",
+      "destination": "/static/jarvis/controller.js"
+    },
+    {
+      "source": "/audio/stark-synth.js",
+      "destination": "/static/audio/stark-synth.js"
     }
   ],
   "headers": [
@@ -92,7 +112,7 @@
       ]
     },
     {
-      "source": "/(patch-apply.js|tracking/precision-filter.js|scene/manip-math.js|scene/stark-manipulator.js|ui/stark-hud.js|audio/hologram-synth.js)",
+      "source": "/(patch-apply.js|tracking/precision-filter.js|tracking/stark-engine.js|scene/manip-math.js|scene/stark-manipulator.js|scene/blueprints.js|scene/diagnostic-shaders.js|ui/stark-hud.js|audio/hologram-synth.js|audio/stark-synth.js|jarvis/controller.js)",
       "headers": [
         {
           "key": "Cache-Control",

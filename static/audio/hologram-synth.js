@@ -143,6 +143,43 @@ export class HologramSynth {
     this._tone({ type: "triangle", from: 2100, to: 1500, gain: 0.02, ms: 160, delay: 0.05 });
   }
 
+  /* Rising harmonic hum while the assembly separates. */
+  explode(intensity = 0.7) {
+    const amount = Math.min(1, Math.max(0, Number(intensity) || 0));
+    this._tone({ type: "sine", from: 92, to: 210 + amount * 120, gain: 0.05 + amount * 0.04, ms: 720 });
+    this._tone({ type: "triangle", from: 460, to: 1280, gain: 0.02 + amount * 0.02, ms: 620, delay: 0.04 });
+    this.sweep(1);
+  }
+
+  /* Short cyan particle burst: filtered noise plus a glassy click. */
+  trash() {
+    if (!this._ready()) return;
+    if (!this.noise) this.noise = this._makeNoise();
+    const now = this.ctx.currentTime;
+    const source = this.ctx.createBufferSource();
+    source.buffer = this.noise;
+    const high = this.ctx.createBiquadFilter();
+    high.type = "highpass";
+    high.frequency.setValueAtTime(1800, now);
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.exponentialRampToValueAtTime(0.075, now + 0.01);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
+    source.connect(high);
+    high.connect(env);
+    env.connect(this.master);
+    source.start(now);
+    source.stop(now + 0.36);
+    this._tone({ type: "triangle", from: 2600, to: 900, gain: 0.03, ms: 180 });
+  }
+
+  /* Deep sub-bass magnetic lock. */
+  reassemble() {
+    this._tone({ type: "sine", from: 74, to: 48, gain: 0.12, ms: 430 });
+    this._tone({ type: "sine", from: 148, to: 92, gain: 0.04, ms: 320, delay: 0.02 });
+    this._tone({ type: "triangle", from: 840, to: 420, gain: 0.018, ms: 180, delay: 0.06 });
+  }
+
   _makeNoise() {
     const length = Math.floor(this.ctx.sampleRate * 0.7);
     const buffer = this.ctx.createBuffer(1, length, this.ctx.sampleRate);
