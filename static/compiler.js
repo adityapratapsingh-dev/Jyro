@@ -5,19 +5,24 @@
 import * as THREE from "three";
 import {
   createHologramMaterial, applyVfx, isHologramMaterial, setHologramHover, setHologramFlash,
-  setHologramDiagnostics,
+  setHologramDiagnostics, setHologramEnergy,
 } from "./hologram.js";
 import { MATERIALS } from "./patch-apply.js";
 import { DIAGNOSTIC_MODES, stressForPart, integrityPercent } from "./scene/diagnostic-shaders.js";
+import { mechanicalEnricher } from "./scene/kinetic-schema.js";
 
+export { mechanicalEnricher };
 export const MAX_PARTS = 48;
 export const MAX_TELEMETRY = 8;
 export const GEOMETRY_TYPES = [
   "box", "sphere", "cylinder", "cone", "torus",
   "octahedron", "icosahedron", "ring", "tube", "lathe",
+  "gear_ring", "segmented_arc", "turbine_blade_array", "piston_rod",
+  "conduit_tube", "beveled_plate", "gyro_gimbal", "octa_core",
+  "holo_ring", "capsule",
 ];
 export const ROLES = ["core", "shell", "ring", "conduit", "strut", "emitter", "hud"];
-export const ANIMATIONS = ["spin", "orbit", "pulse", "bob"];
+export const ANIMATIONS = ["spin", "orbit", "pulse", "bob", "oscillate", "energyFlow"];
 
 export const DEFAULT_VFX = {
   palette: { primary: "#00f0ff", secondary: "#0a3d4d", accent: "#7ffcff" },
@@ -46,6 +51,28 @@ const PARAMS = {
   ring: { innerRadius: [0.36, 0, 6], outerRadius: [0.5, 0.02, 6], thetaSegments: [48, 8, 64, 1] },
   tube: { radius: [0.05, 0.005, 2], tubularSegments: [32, 8, 96, 1] },
   lathe: { segments: [32, 3, 64, 1] },
+  gear_ring: {
+    radius: [0.65, 0.05, 6], tube: [0.08, 0.005, 1], teeth: [24, 6, 64, 1],
+    radialSegments: [8, 3, 24, 1], tubularSegments: [64, 8, 96, 1],
+  },
+  segmented_arc: {
+    innerRadius: [0.42, 0, 6], outerRadius: [0.62, 0.02, 6], thetaSegments: [40, 6, 96, 1],
+    phiSegments: [1, 1, 8, 1], thetaStart: [0, -Math.PI * 2, Math.PI * 2], thetaLength: [Math.PI * 1.4, 0.05, Math.PI * 2],
+  },
+  turbine_blade_array: {
+    radius: [0.85, 0.05, 6], height: [0.35, 0.02, 4], blades: [16, 3, 48, 1], hubRadius: [0.2, 0.02, 2],
+  },
+  piston_rod: { radius: [0.06, 0.01, 1], height: [1, 0.02, 6], radialSegments: [16, 3, 32, 1] },
+  conduit_tube: { radius: [0.05, 0.005, 1], tubularSegments: [32, 8, 96, 1] },
+  beveled_plate: { width: [0.8, 0.02, 8], height: [0.5, 0.02, 8], depth: [0.12, 0.02, 4] },
+  gyro_gimbal: {
+    radius: [0.8, 0.02, 6], tube: [0.05, 0.005, 1], radialSegments: [12, 3, 32, 1], tubularSegments: [64, 8, 96, 1],
+  },
+  octa_core: { radius: [0.55, 0.02, 4], detail: [0, 0, 2, 1] },
+  holo_ring: {
+    radius: [0.75, 0.02, 6], tube: [0.02, 0.005, 1], radialSegments: [8, 3, 24, 1], tubularSegments: [64, 8, 96, 1],
+  },
+  capsule: { radius: [0.3, 0.02, 2], length: [0.8, 0, 6], capSegments: [8, 2, 24, 1], radialSegments: [16, 3, 32, 1] },
 };
 
 const BOUND = 12;
@@ -88,7 +115,7 @@ function cleanGeometry(raw) {
     const value = clampNum(source[name], fallback, lo, hi);
     params[name] = whole ? Math.round(value) : value;
   }
-  if (type === "tube") {
+  if (type === "tube" || type === "conduit_tube") {
     const points = Array.isArray(source.points) ? source.points.slice(0, 32) : [];
     const clean = points
       .filter((p) => Array.isArray(p) && p.length >= 3)
@@ -102,7 +129,7 @@ function cleanGeometry(raw) {
       .map((p) => [Math.max(0, clampNum(p[0], 0, 0, BOUND)), clampNum(p[1], 0, -BOUND, BOUND)]);
     params.points = clean.length >= 2 ? clean : [[0.1, 0], [0.5, 0.4], [0.1, 0.8]];
   }
-  if (type === "ring" && params.outerRadius <= params.innerRadius) {
+  if ((type === "ring" || type === "segmented_arc") && params.outerRadius <= params.innerRadius) {
     params.outerRadius = params.innerRadius + 0.1;
   }
   return { type, params };
@@ -110,10 +137,19 @@ function cleanGeometry(raw) {
 
 function cleanAnimation(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const type = String(raw.type || "").toLowerCase();
+  const lowered = String(raw.type || "").toLowerCase();
+  const type = lowered === "energyflow" ? "energyFlow" : lowered;
   if (!ANIMATIONS.includes(type)) return null;
   const axis = ["x", "y", "z"].includes(String(raw.axis).toLowerCase()) ? String(raw.axis).toLowerCase() : "y";
-  return { type, axis, speed: clampNum(raw.speed, 1, 0.05, 4) };
+  return {
+    type, axis,
+    speed: clampNum(raw.speed, 1, 0.05, 4),
+    amplitude: clampNum(raw.amplitude, 0.12, 0, 2),
+    radius: clampNum(raw.radius, 0.35, 0, 4),
+    phase: clampNum(raw.phase, 0, -Math.PI * 4, Math.PI * 4),
+    minEmissive: clampNum(raw.minEmissive, 0.08, 0, 2),
+    maxEmissive: clampNum(raw.maxEmissive, 0.65, 0, 3),
+  };
 }
 
 /* Defensive mirror of the server schema: unknown geometry is dropped, not
@@ -133,14 +169,17 @@ export function validateBlueprint(raw) {
     while (seen.has(id)) id = `${slug(item.id, "part")}-${suffix++}`;
     seen.add(id);
     const role = ROLES.includes(String(item.role).toLowerCase()) ? String(item.role).toLowerCase() : "shell";
+    const position = clampVec(item.position, [0, 0, 0], -BOUND, BOUND);
+    const rotation = clampVec(item.rotation, [0, 0, 0], -Math.PI * 4, Math.PI * 4);
+    const scale = clampVec(item.scale, [1, 1, 1], 0.05, 12);
     parts.push({
       id,
       name: String(item.name || id).slice(0, 48),
       parentId: typeof item.parentId === "string" ? slug(item.parentId, "") : null,
       geometry,
-      position: clampVec(item.position, [0, 0, 0], -BOUND, BOUND),
-      rotation: clampVec(item.rotation, [0, 0, 0], -Math.PI * 4, Math.PI * 4),
-      scale: clampVec(item.scale, [1, 1, 1], 0.05, 12),
+      position,
+      rotation,
+      scale,
       explodeVector: clampVec(item.explodeVector, [0, 0, 0], -8, 8),
       role,
       animation: cleanAnimation(item.animation),
@@ -148,6 +187,12 @@ export function validateBlueprint(raw) {
       material: MATERIALS.includes(String(item.material).toLowerCase())
         ? String(item.material).toLowerCase()
         : null,
+      detachable: item.detachable !== false,
+      homeTransform: {
+        position: position.slice(),
+        rotation: rotation.slice(),
+        scale: scale.slice(),
+      },
     });
   }
   if (!parts.length) throw new Error("blueprint has no supported parts");
@@ -217,6 +262,43 @@ function geometryFor(type, params) {
     }
     case "lathe":
       return new THREE.LatheGeometry(params.points.map(([r, y]) => new THREE.Vector2(r, y)), params.segments);
+    case "gear_ring":
+      return new THREE.TorusGeometry(
+        params.radius, params.tube, params.radialSegments, params.tubularSegments
+      );
+    case "segmented_arc":
+      return new THREE.RingGeometry(
+        params.innerRadius, params.outerRadius, params.thetaSegments,
+        params.phiSegments, params.thetaStart, params.thetaLength
+      );
+    case "turbine_blade_array":
+      return new THREE.CylinderGeometry(
+        params.hubRadius, params.radius, params.height, params.blades, 1, true
+      );
+    case "piston_rod":
+      return new THREE.CylinderGeometry(
+        params.radius, params.radius, params.height, params.radialSegments
+      );
+    case "conduit_tube": {
+      const curve = new THREE.CatmullRomCurve3(params.points.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
+      return new THREE.TubeGeometry(curve, params.tubularSegments, params.radius, 8, false);
+    }
+    case "beveled_plate":
+      return new THREE.BoxGeometry(params.width, params.height, params.depth);
+    case "gyro_gimbal":
+      return new THREE.TorusGeometry(
+        params.radius, params.tube, params.radialSegments, params.tubularSegments
+      );
+    case "octa_core":
+      return new THREE.OctahedronGeometry(params.radius, params.detail);
+    case "holo_ring":
+      return new THREE.TorusGeometry(
+        params.radius, params.tube, params.radialSegments, params.tubularSegments
+      );
+    case "capsule":
+      return new THREE.CapsuleGeometry(
+        params.radius, params.length, params.capSegments, params.radialSegments
+      );
     default:
       return null;
   }
@@ -318,7 +400,7 @@ export function disposeObject(root) {
 
 /* Build nested groups, CAD edges, telemetry sprites and per-part metadata. */
 export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan", telemetry = true } = {}) {
-  const clean = validateBlueprint(blueprint);
+  const clean = validateBlueprint(mechanicalEnricher(blueprint));
   const style = normalizeVfx(vfx);
   const group = new THREE.Group();
   group.name = "hologram";
@@ -353,6 +435,21 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 32), edgeMaterial);
     edges.renderOrder = 2;
 
+    const ghostMaterial = new THREE.LineBasicMaterial({
+      color: new THREE.Color("#54f4ff"),
+      transparent: true,
+      opacity: 0.33,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    ghostMaterial.userData.baseOpacity = 0.33;
+    const ghost = new THREE.LineSegments(edges.geometry, ghostMaterial);
+    ghost.name = `${part.id}-socket`;
+    ghost.visible = false;
+    ghost.renderOrder = 1;
+    ghost.userData.isGhostSocket = true;
+    ghost.userData.ghostFor = part.id;
+
     const holder = new THREE.Group();
     holder.name = part.id;
     holder.position.fromArray(part.position);
@@ -377,6 +474,13 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
         part.rotation[0], part.rotation[1], part.rotation[2], "YXZ"
       ),
       baseScale: new THREE.Vector3().fromArray(part.scale),
+      homeTransform: {
+        position: part.homeTransform.position.slice(),
+        rotation: part.homeTransform.rotation.slice(),
+        scale: part.homeTransform.scale.slice(),
+      },
+      detachable: part.detachable !== false,
+      ghost,
       mesh,
       edges,
       isHologramPart: true,
@@ -408,6 +512,19 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
     if (parent && child && parent !== child) parent.add(child);
   }
 
+  for (const part of parts) {
+    const data = part.holder.userData;
+    const ghost = data.ghost;
+    if (!ghost) continue;
+    ghost.position.fromArray(data.homeTransform.position);
+    ghost.rotation.order = "YXZ";
+    ghost.rotation.set(
+      data.homeTransform.rotation[0], data.homeTransform.rotation[1], data.homeTransform.rotation[2]
+    );
+    ghost.scale.fromArray(data.homeTransform.scale);
+    (part.holder.parent || group).add(ghost);
+  }
+
   group.updateMatrixWorld(true);
   const localBounds = new THREE.Box3().setFromObject(group);
   const rings = particleRings(style.particleRingCount, localBounds, style.palette.accent);
@@ -431,27 +548,65 @@ export function setExplode(parts, amount) {
 export function animateParts(parts, dt, elapsed) {
   for (const part of parts) {
     const data = part.holder.userData;
-    if (data.manipulated) continue;
+    if (data.manipulated || data.animationPaused) continue;
     const animation = data.animation;
     if (!animation) continue;
     const speed = animation.speed ?? 1;
+    const axis = animation.axis || "y";
+    const phase = (animation.phase || 0) + elapsed * speed;
     if (animation.type === "spin") {
-      const axis = animation.axis || "y";
-      part.holder.rotation[axis] = data.baseRotation[axis] + elapsed * speed;
+      part.holder.rotation[axis] = data.baseRotation[axis] + phase;
     } else if (animation.type === "orbit") {
-      const radius = 0.18 + Math.abs(data.explodeVector.length()) * 0.2;
-      part.holder.position.x = data.basePosition.x + Math.cos(elapsed * speed) * radius
-        + data.explodeVector.x * data.explodeAmount;
-      part.holder.position.z = data.basePosition.z + Math.sin(elapsed * speed) * radius
-        + data.explodeVector.z * data.explodeAmount;
+      const radius = (animation.radius ?? 0.35) + Math.abs(data.explodeVector.length()) * 0.08;
+      const c = Math.cos(phase) * radius;
+      const sValue = Math.sin(phase) * radius;
+      part.holder.position.copy(data.basePosition)
+        .addScaledVector(data.explodeVector, data.explodeAmount);
+      if (axis === "x") {
+        part.holder.position.y += c;
+        part.holder.position.z += sValue;
+      } else if (axis === "z") {
+        part.holder.position.x += c;
+        part.holder.position.y += sValue;
+      } else {
+        part.holder.position.x += c;
+        part.holder.position.z += sValue;
+      }
     } else if (animation.type === "pulse") {
-      const s = 1 + Math.sin(elapsed * 2 * speed) * 0.05;
-      part.holder.scale.copy(data.baseScale).multiplyScalar(s);
+      const spread = Math.max(0, (animation.maxEmissive ?? 0.65) - (animation.minEmissive ?? 0.08));
+      const energy = (animation.minEmissive ?? 0.08) + spread * (0.5 + 0.5 * Math.sin(phase));
+      const scale = 1 + Math.sin(phase) * 0.045;
+      part.holder.scale.copy(data.baseScale).multiplyScalar(scale);
+      setHologramEnergy(part.material, energy, speed);
+    } else if (animation.type === "oscillate") {
+      const amount = Math.sin(phase) * (animation.amplitude ?? 0.12);
+      part.holder.position.copy(data.basePosition)
+        .addScaledVector(data.explodeVector, data.explodeAmount);
+      part.holder.position[axis] += amount;
+    } else if (animation.type === "energyFlow") {
+      setHologramEnergy(part.material, 0.72, speed);
     } else if (animation.type === "bob") {
       part.holder.position.y = data.basePosition.y + Math.sin(elapsed * 1.6 * speed) * 0.08
         + data.explodeVector.y * data.explodeAmount;
     }
   }
+}
+
+export function setGhostVisibility(compiled, nodeId, visible, proximity = 0) {
+  const part = findPart(compiled, nodeId);
+  if (!part) return null;
+  const ghost = part.holder.userData.ghost;
+  if (!ghost) return null;
+  ghost.visible = !!visible;
+  const p = clampNum(proximity, 0, 0, 1);
+  const base = ghost.material.userData.baseOpacity ?? 0.33;
+  ghost.material.opacity = base + p * 0.62;
+  ghost.scale.set(
+    part.holder.userData.homeTransform.scale[0] * (1 + p * 0.035),
+    part.holder.userData.homeTransform.scale[1] * (1 + p * 0.035),
+    part.holder.userData.homeTransform.scale[2] * (1 + p * 0.035)
+  );
+  return ghost;
 }
 
 export function animateRings(compiled, dt) {
