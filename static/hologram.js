@@ -86,6 +86,8 @@ uniform float uFlash;
 uniform float uFlashY;
 uniform float uDiagMode;
 uniform float uStress;
+uniform float uEnergy;
+uniform float uEnergySpeed;
 
 varying vec3 vNormalV;
 varying vec3 vViewDir;
@@ -112,9 +114,11 @@ void main() {
   float edgeGlow = smoothstep(0.22, 0.0, abs(vCut));
   float flashBand = smoothstep(0.16, 0.0, abs(vWorld.y - uFlashY)) * uFlash;
   float hoverGlow = uHover * (0.22 + fresnel * 0.7);
+  float flow = 0.5 + 0.5 * sin(vWorld.y * 11.0 - uTime * uEnergySpeed * 4.0);
+  float energy = uEnergy * (0.18 + flow * 0.82);
   float alpha = (0.07 + fresnel * 0.85 + scan * 0.10 + fine * 0.03
                  + edgeGlow * 0.55 + vContact * 0.9
-                 + hoverGlow * 0.35 + flashBand * 0.8) * uOpacity * flicker * drop;
+                 + hoverGlow * 0.35 + flashBand * 0.8 + energy * 0.12) * uOpacity * flicker * drop;
 
   vec3 color = mix(uCore, uRim, clamp(fresnel + scan * 0.25 + hoverGlow, 0.0, 1.0));
   color += uRim * scan * 0.35;
@@ -122,6 +126,7 @@ void main() {
   color += uAccent * vContact * 1.2;
   color += uAccent * hoverGlow * 0.9;
   color += uAccent * flashBand * 1.6;
+  color += uAccent * energy * (0.35 + scan * 0.65);
 
   // STRESS_TEST: thermal load ramps from cyan through amber to crimson.
   if (uDiagMode > 0.5 && uDiagMode < 1.5) {
@@ -202,6 +207,8 @@ export function createHologramMaterial({
       uFlashY: { value: 0 },
       uDiagMode: { value: 0 },
       uStress: { value: 0 },
+      uEnergy: { value: 0 },
+      uEnergySpeed: { value: 1 },
     },
     vertexShader,
     fragmentShader,
@@ -287,6 +294,12 @@ export function setHologramDiagnostics(material, mode = 0, stress = 0) {
   if (!isHologramMaterial(material)) return;
   material.uniforms.uDiagMode.value = clampNumber(mode, 0, 2);
   material.uniforms.uStress.value = clampNumber(stress, 0, 1);
+}
+
+export function setHologramEnergy(material, value, speed = 1) {
+  if (!isHologramMaterial(material)) return;
+  material.uniforms.uEnergy.value = clampNumber(value, 0, 3);
+  material.uniforms.uEnergySpeed.value = clampNumber(speed, 0, 8);
 }
 
 export function setHologramTint(material, color, mix = 1) {

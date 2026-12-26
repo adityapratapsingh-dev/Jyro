@@ -20,8 +20,8 @@ export const DEFAULT_ONE_EURO = Object.freeze({
 });
 
 export const DEFAULT_GESTURE = Object.freeze({
-  pinchEngage: 0.26,
-  pinchRelease: 0.40,
+  pinchEngage: 0.25,
+  pinchRelease: 0.39,
   fingerEngage: 0.78,
   fingerRelease: 0.62,
   pinchReach: 0.55,

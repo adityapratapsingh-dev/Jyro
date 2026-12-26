@@ -15,6 +15,7 @@ import {
 import {
   createLandmarkFilter, createPoseInterpolator, GestureStateMachine, GESTURES, KineticInertia,
 } from "./tracking/precision-filter.js";
+import { handBasis, handWorldMatrix, fingerCurlAngles } from "./tracking/hand-physics.js";
 import { getHeroBlueprint, HERO_BLUEPRINT_LIST } from "./scene/blueprints.js";
 import {
   DIAGNOSTIC_MODES, nextDiagnosticMode, caliperPoints,
@@ -23,6 +24,10 @@ import {
   JarvisController, JarvisUndoStack, validateJarvisResult, localJarvisReply,
 } from "./jarvis/controller.js";
 import { StarkManipulator } from "./scene/stark-manipulator.js";
+import { HoloShelfView } from "./scene/holo-shelf-view.js";
+import { ShelfOverlay } from "./ui/shelf-overlay.js";
+import { HoloBinView } from "./scene/holo-bin-view.js";
+import { BIN_ZONE, BinState, isBinToss } from "./scene/holo-bin.js";
 import { StarkHUD, formatXyz } from "./ui/stark-hud.js";
 import { HologramSynth } from "./audio/hologram-synth.js";
 import { applyPatchOps, PatchHistory, PatchError } from "./patch-apply.js";
@@ -246,6 +251,19 @@ const sketchGroup = new THREE.Group();
 const modelGroup = new THREE.Group();
 scene.add(sketchGroup, modelGroup);
 
+const viewDepth = () => camera.position.distanceTo(controls.target);
+const shelf = new HoloShelfView({ scene, camera, canvas: glCanvas, getDepth: viewDepth });
+const shelfUi = new ShelfOverlay(6);
+const binState = new BinState({ capacity: 16 });
+const holoBin = new HoloBinView({ scene, camera, canvas: glCanvas, getDepth: viewDepth });
+S.shelf = shelf;
+S.shelfUi = shelfUi;
+S.bin = holoBin;
+S.binState = binState;
+shelfUi.bays.forEach((bay, index) => {
+  bay.addEventListener("click", () => onShelfBayClick(index));
+});
+
 // slow drifting motes: they give the empty space depth and parallax while the
 // view orbits, at the cost of one draw call
 function dustSprite() {
@@ -337,6 +355,10 @@ S.stark.manipulator = new StarkManipulator({
     onScrub: starkScrub,
     onToss: starkToss,
     onBimanual: starkBimanual,
+    onDrop: starkDrop,
+    onSnap: starkSnap,
+    onSocketLock: starkSocketLock,
+    onOrbit: starkOrbit,
   },
 });
 
@@ -1089,8 +1111,11 @@ function trackerFor(label) {
       filter: createLandmarkFilter(),
       machine: new GestureStateMachine(),
       interpolator: createPoseInterpolator({ maxExtrapolationMs: 55 }),
+      worldFilter: createLandmarkFilter({ minCutoff: 1.5, beta: 0.02, dCutoff: 1.2 }),
+      worldInterpolator: createPoseInterpolator({ maxExtrapolationMs: 55 }),
       lastSeen: 0,
       seeded: false,
+      worldSeeded: false,
     };
     handTrackers.set(label, tracker);
   }
@@ -1115,6 +1140,7 @@ function trackHands() {
     lastVideoTime = video.currentTime;
     S.lastDetectAt = now;
     const landmarks = res?.landmarks || [];
+    const worldLandmarks = res?.worldLandmarks || [];
     const handedness = res?.handedness || [];
     const byLabel = new Map();
     let confidence = 0;
@@ -1125,21 +1151,28 @@ function trackHands() {
       let key = label;
       let suffix = 2;
       while (byLabel.has(key)) key = `${label}-${suffix++}`;
-      byLabel.set(key, lm);
+      byLabel.set(key, { lm, world: worldLandmarks[i] || null });
     });
     S.trackConfidence = confidence;
     if (byLabel.size) {
       S.lastDetectAt = now;
       const hands = [];
       const keys = [];
-      for (const [key, lm] of byLabel) {
+      for (const [key, entry] of byLabel) {
         const tracker = trackerFor(key);
         if (!tracker.seeded) {
-          tracker.filter.reset(lm);
+          tracker.filter.reset(entry.lm);
           tracker.seeded = true;
         }
-        const pose = tracker.filter.filter(lm, now);
+        const pose = tracker.filter.filter(entry.lm, now);
         tracker.interpolator.push(pose, now);
+        const worldSource = entry.world || entry.lm;
+        if (!tracker.worldSeeded) {
+          tracker.worldFilter.reset(worldSource);
+          tracker.worldSeeded = true;
+        }
+        const worldPose = tracker.worldFilter.filter(worldSource, now);
+        tracker.worldInterpolator.push(worldPose, now);
         tracker.lastSeen = now;
         hands.push(pose);
         keys.push(key);
@@ -1559,12 +1592,16 @@ const radialInput = {
   wrist: { x: 0, y: 0 }, leftGesture: "", index: { x: 0, y: 0 }, indexGesture: "", now: 0,
 };
 const telemetryInput = { confidence: 0, mode: "ORBIT", fps: 0 };
-const starkRight = {
-  present: false, lm: null, gesture: "", label: "", screenX: 0, screenY: 0, wristX: 0, wristY: 0,
-};
-const starkLeft = {
-  present: false, lm: null, gesture: "", label: "", screenX: 0, screenY: 0, wristX: 0, wristY: 0,
-};
+function makeStarkHand() {
+  return {
+    present: false, lm: null, gesture: "", label: "", screenX: 0, screenY: 0, wristX: 0, wristY: 0,
+    worldLm: null, curl: null, pinchDistance: 9,
+    handPos: new THREE.Vector3(), handMatrix: new THREE.Matrix4(),
+  };
+}
+const starkRight = makeStarkHand();
+const starkLeft = makeStarkHand();
+const _handAnchor = new THREE.Vector3();
 
 const formatDims = (d) =>
   `${(d?.[0] || 0).toFixed(2)} × ${(d?.[1] || 0).toFixed(2)} × ${(d?.[2] || 0).toFixed(2)}`;
@@ -1577,8 +1614,10 @@ function fillStarkHand(target, key, now) {
   const tracker = handTrackers.get(key);
   if (!tracker) return false;
   const pose = tracker.interpolator.sample(now) || tracker.filter.pose;
+  const worldPose = tracker.worldInterpolator.sample(now) || tracker.worldFilter.pose;
   target.present = true;
   target.lm = pose;
+  target.worldLm = worldPose;
   target.label = key;
   target.gesture = tracker.machine.update(pose);
   const r = videoRect();
@@ -1586,6 +1625,26 @@ function fillStarkHand(target, key, now) {
   target.screenY = r.y + pose[8].y * r.h;
   target.wristX = r.x + (1 - pose[0].x) * r.w;
   target.wristY = r.y + pose[0].y * r.h;
+  target.pinchDistance = dist2(pose[4], pose[8]) / Math.max(dist2(pose[0], pose[9]), 0.02);
+  target.curl = fingerCurlAngles(worldPose?.[5] ? worldPose : pose);
+
+  // The rigid anchor sits midway between thumb and index tips, not on the
+  // wrist: that is the point the user perceives as "between my fingers".
+  const ax = (pose[4].x + pose[8].x) * 0.5;
+  const ay = (pose[4].y + pose[8].y) * 0.5;
+  const px = r.x + (1 - ax) * r.w;
+  const py = r.y + ay * r.h;
+  const width = glCanvas.clientWidth || 1;
+  const height = glCanvas.clientHeight || 1;
+  const depth = camera.position.distanceTo(controls.target);
+  normToWorld(px / width, py / height, depth - CAM_DIST);
+  _handAnchor.copy(_hit);
+  if (worldPose?.[5]) {
+    _handAnchor.z += Math.max(-3, Math.min(3, (worldPose[5].z || 0) * 6));
+  }
+  target.handPos.copy(_handAnchor);
+  const basis = handBasis(worldPose?.[5] ? worldPose : pose);
+  target.handMatrix.fromArray(handWorldMatrix(basis, [_handAnchor.x, _handAnchor.y, _handAnchor.z]));
   return true;
 }
 
@@ -1631,6 +1690,16 @@ function processStark(now, dt) {
   }
 
   sampleStarkHands(now);
+  const shelfWidth = glCanvas.clientWidth || 1;
+  if (!manipulator.grab && shelf.state.occupiedCount > 0
+      && starkRight.present && starkRight.screenX > shelfWidth * 0.9) {
+    shelfUi.reveal(true);
+  }
+  if (starkRight.present && starkRight.gesture === "PINCH_GRAB" && !manipulator.grab
+      && shelfUi.revealed) {
+    const bay = shelfUi.hitTest(starkRight.screenX, starkRight.screenY);
+    if (bay >= 0 && shelf.state.has(bay)) retrieveFromShelf(bay);
+  }
   if (S.sliceMode && starkLeft.present && starkLeft.gesture === "OPEN_PALM") {
     S.slice = clamp(starkLeft.wristX / Math.max(glCanvas.clientWidth, 1), 0, 1);
     const sliceBox = $("opt-slice");
@@ -2122,16 +2191,20 @@ function updateBursts(dt) {
   }
 }
 
-function trashPart(id, velocity = null) {
+function trashPart(id, velocity = null, at = null, { effect = "trash" } = {}) {
   if (!S.compiled || !S.holoBlueprint) return false;
   const part = findPart(S.compiled, id);
   if (!part) return false;
   const before = liveBlueprint() || S.holoBlueprint;
   S.stark.history.record(before, { affected: [id], label: `trash ${id}` });
   jarvisSnapshot(`Discarded ${id}`);
+  if (shelf.isParked(id)) {
+    shelf.remove(id);
+    shelfUi.update(shelf.state);
+  }
   const position = new THREE.Vector3();
   part.holder.getWorldPosition(position);
-  spawnShatter(position, S.holoVfx?.palette?.accent || "#7ffcff");
+  spawnShatter(at || position, S.holoVfx?.palette?.accent || "#7ffcff");
   const removedSprites = new Set();
   part.holder.traverse((node) => { if (node.isSprite) removedSprites.add(node); });
   const parent = part.holder.parent;
@@ -2150,7 +2223,9 @@ function trashPart(id, velocity = null) {
   S.stark.callout = null;
   S.stark.hud.setCallout(null);
   S.stark.hud.setBeam(null);
-  S.stark.synth.trash();
+  if (effect && typeof S.stark.synth[effect] === "function") S.stark.synth[effect]();
+  else S.stark.synth.trash();
+  updateUndoUi();
   const speed = velocity ? ` · ${Math.round(Math.hypot(velocity.x, velocity.y) / 100) / 10} u/s` : "";
   toast(`Trashed ${id}${speed} — Z to undo`, "warn", 3200);
   speech.say("Part discarded.");
@@ -2158,8 +2233,145 @@ function trashPart(id, velocity = null) {
   return true;
 }
 
-function starkToss(id, velocity) {
-  trashPart(id, velocity);
+function updateUndoUi() {
+  const button = $("rail-undo");
+  if (button) button.disabled = !S.stark.history.canUndo();
+}
+
+function starkDrop(id, point, velocity) {
+  if (!point) return null;
+  const width = glCanvas.clientWidth || 1;
+  const height = glCanvas.clientHeight || 1;
+  if (holoBin.contains(point.x, point.y) || isBinToss(point, velocity, width, height)) {
+    disposeToBin(id, velocity);
+    return "bin";
+  }
+  if (shelfUi.revealed) {
+    const bay = shelfUi.hitTest(point.x, point.y);
+    if (bay >= 0) {
+      parkOnShelf(id, bay);
+      return "shelf";
+    }
+  }
+  return null;
+}
+
+function disposeToBin(id, velocity = null) {
+  if (!S.compiled) return false;
+  const at = holoBin.worldPosition.clone();
+  const disposed = trashPart(id, velocity, at, { effect: "vortexShatter" });
+  if (disposed) {
+    binState.dispose({ id, velocity: velocity ? { ...velocity } : null });
+    holoBin.update({ active: true, proximity: 1 }, 1 / 60);
+  }
+  return disposed;
+}
+
+function parkOnShelf(partId, bay = -1) {
+  const part = findPart(S.compiled, partId);
+  if (!part) return false;
+  const entry = shelf.park(part, bay);
+  if (!entry) {
+    toast("Every shelf bay is occupied", "warn", 2200);
+    return false;
+  }
+  shelfUi.update(shelf.state);
+  S.stark.synth.snap();
+  S.stark.selected = null;
+  toast(`Stored ${entry.name} in bay ${String(entry.bay + 1).padStart(2, "0")}`, "", 2400);
+  return true;
+}
+
+function retrieveFromShelf(bay) {
+  const entry = shelf.retrieve(bay);
+  if (!entry) return false;
+  shelfUi.update(shelf.state);
+  if (!starkRight.present) {
+    S.stark.synth.materialize();
+    toast(`Retrieved ${entry.name}`, "", 1800);
+    return true;
+  }
+  const grabbed = S.stark.manipulator?.beginExternalGrab(
+    entry.part.id, starkRight, performance.now()
+  );
+  if (grabbed) {
+    S.stark.selected = entry.part.id;
+    S.stark.synth.lock();
+    toast(`Retrieved ${entry.name}`, "", 1800);
+  }
+  return grabbed;
+}
+
+function toggleShelf() {
+  const open = shelfUi.toggle();
+  toast(open ? "Storage shelf open — pick a bay" : "Storage shelf stowed", "", 1800);
+}
+
+function onShelfBayClick(index) {
+  if (shelf.state.has(index)) {
+    retrieveFromShelf(index);
+    return;
+  }
+  if (S.stark.selected) {
+    parkOnShelf(S.stark.selected, index);
+    return;
+  }
+  toast("Pinch a part or select one before storing it", "warn", 2200);
+}
+
+function starkToss(id, velocity, point = null) {
+  const width = glCanvas.clientWidth || 1;
+  const height = glCanvas.clientHeight || 1;
+  if (isBinToss(point, velocity, width, height)) return disposeToBin(id, velocity);
+  return trashPart(id, velocity);
+}
+
+function starkSnap(id) {
+  S.stark.synth.socketLock();
+  toast(`Socket lock · ${id}`, "", 1500);
+}
+
+function starkSocketLock() {
+  S.stark.synth.socketLock();
+}
+
+function starkOrbit(delta) {
+  if (!delta) return;
+  modelGroup.rotation.y += delta.dx * 2.6;
+  modelGroup.rotation.x = clamp(modelGroup.rotation.x + delta.dy * 1.2, -0.62, 0.62);
+  S.inertia.push(delta.dx * 2.6, 1 / 30);
+}
+
+function updateShelfAndBin(now, dt) {
+  const manipulator = S.stark.manipulator;
+  const holding = !!manipulator?.grab;
+  const right = starkRight.present ? starkRight : null;
+  const width = glCanvas.clientWidth || 1;
+  const height = glCanvas.clientHeight || 1;
+  const nearRight = !!right && right.screenX > width * 0.76;
+  const retrieveHover = !!right && !holding && right.screenX > width * 0.9
+    && right.gesture === "POINT" && shelf.state.occupiedCount > 0;
+  const wantShelf = shelfUi.pinned || (!!right && ((holding && nearRight) || retrieveHover));
+  if (wantShelf !== shelfUi.revealed) {
+    shelfUi.reveal(wantShelf);
+    S.stark.synth.shelfSlide(wantShelf);
+  }
+  if (shelf.entries.size) {
+    if (now - (S.shelf.lastCentersAt || 0) > 80) {
+      S.shelf.lastCentersAt = now;
+      S.shelf.centers = shelfUi.centers();
+    }
+    shelf.update(S.shelf.centers, dt);
+  }
+  let proximity = 0;
+  if (right) {
+    const bx = width * (BIN_ZONE.x + BIN_ZONE.radius * 0.5);
+    const by = height * (BIN_ZONE.y + BIN_ZONE.radius * 0.5);
+    proximity = clamp(1 - Math.hypot(right.screenX - bx, right.screenY - by) / (Math.min(width, height) * 0.34), 0, 1);
+  }
+  binState.setActive(holding, holding ? proximity : 0);
+  holoBin.update({ active: holding, proximity: holding ? proximity : 0 }, dt);
+  holoBin.group.visible = !!S.generated;
 }
 
 function starkBimanual(value) {
@@ -2174,8 +2386,10 @@ function starkBimanual(value) {
 }
 
 function updateStarkTelemetry() {
-  const mode = S.diagnostic === DIAGNOSTIC_MODES.STRESS_TEST
-    ? "STRESS" : S.diagnostic === DIAGNOSTIC_MODES.WIREFRAME_CAD ? "CAD" : "HOLO";
+  const mode = S.stark.manipulator?.grab ? "6DOF"
+    : shelfUi.revealed ? "SHELF"
+    : S.diagnostic === DIAGNOSTIC_MODES.STRESS_TEST ? "STRESS"
+    : S.diagnostic === DIAGNOSTIC_MODES.WIREFRAME_CAD ? "CAD" : "HOLO";
   const modeEl = $("stark-mode");
   if (modeEl) modeEl.textContent = mode;
   const integrityEl = $("stark-integrity");
@@ -2189,7 +2403,7 @@ function updateStarkTelemetry() {
   const lockEl = $("stark-lock");
   if (lockEl) {
     const locked = S.handLock > 0.35;
-    lockEl.textContent = locked ? "LOCK" : "SEEK";
+    lockEl.textContent = S.stark.manipulator?.grab ? "RIGID" : locked ? "LOCK" : "SEEK";
     lockEl.classList.toggle("locked", locked);
   }
   S.stark.hud.setHandLock(S.handLock);
@@ -2281,6 +2495,11 @@ function wireJarvisUI() {
     S.stark.manipulator?.reassembleAll();
     S.stark.synth.reassemble();
     setJarvisTranscript("Magnetic reassembly complete.", false);
+  });
+  $("rail-shelf")?.addEventListener("click", toggleShelf);
+  $("rail-undo")?.addEventListener("click", () => {
+    undoPatch();
+    updateUndoUi();
   });
   $("rail-record")?.addEventListener("click", () => {
     toggleRecord();
@@ -2525,6 +2744,31 @@ const releasePointer = () => {
 stage.addEventListener("pointerup", releasePointer);
 stage.addEventListener("pointercancel", releasePointer);
 window.addEventListener("blur", releasePointer);
+
+let selectPress = { x: 0, y: 0 };
+glCanvas.addEventListener("pointerdown", (ev) => {
+  selectPress = { x: ev.clientX, y: ev.clientY };
+});
+glCanvas.addEventListener("click", (ev) => {
+  if (!S.compiled || Math.hypot(ev.clientX - selectPress.x, ev.clientY - selectPress.y) > 6) return;
+  const rect = glCanvas.getBoundingClientRect();
+  _ndc.set(
+    ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+    -((ev.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+  );
+  _ray.setFromCamera(_ndc, camera);
+  const meshes = S.compiled.parts.map((part) => part.mesh);
+  const hit = _ray.intersectObjects(meshes, false)[0];
+  if (!hit) {
+    S.stark.selected = null;
+    return;
+  }
+  const part = S.compiled.parts.find((candidate) => candidate.mesh === hit.object);
+  if (!part || part.holder.userData.shelfParked) return;
+  S.stark.selected = part.id;
+  S.stark.synth.select?.();
+  toast(`Selected ${part.name || part.id} — tap a shelf bay to store it`, "", 2400);
+});
 
 function pointerToWorld(ev) {
   const nx = ev.clientX / Math.max(glCanvas.clientWidth, 1);
@@ -2847,6 +3091,11 @@ function syncSlice() {
 }
 
 function clearModelView() {
+  shelf.clear();
+  shelfUi.pinned = false;
+  shelfUi.reveal(false);
+  shelfUi.update(shelf.state);
+  binState.clear();
   disposeGroup(modelGroup);
   S.compiled = null;
   S.generated = false;
@@ -2879,6 +3128,10 @@ function loadHologram(blueprint, vfx, {
     return null;
   }
 
+  shelf.clear();
+  shelfUi.update(shelf.state);
+  shelfUi.reveal(false);
+  binState.clear();
   enableHolo();
   S.isolateRestore?.();
   S.isolateRestore = null;
@@ -2944,6 +3197,7 @@ function loadHologram(blueprint, vfx, {
   paintResult(S.spec);
 
   if (!keepHistory) S.stark.history.clear();
+  updateUndoUi();
   S.stark.manipulator?.setCompiled(compiled);
   S.inertia.reset();
   setDiagnosticMode(S.diagnostic, false);
@@ -3267,6 +3521,7 @@ async function requestPatch(instruction) {
 
 function undoPatch() {
   const entry = S.stark.history.undo();
+  updateUndoUi();
   if (!entry) {
     toast("No patch to undo", "warn", 2200);
     return;
@@ -3394,6 +3649,11 @@ function backToDrawing() {
   S.legacySpec = null;
   S.stark.manipulator?.clear();
   S.stark.history.clear();
+  shelf.clear();
+  shelfUi.update(shelf.state);
+  shelfUi.reveal(false);
+  binState.clear();
+  updateUndoUi();
   S.stark.hovered = null;
   S.stark.selected = null;
   S.stark.callout = null;
@@ -3578,6 +3838,7 @@ function animate(now) {
   trackHands();
   if (S.mode === "hand") processHand();
   processStark(now, dt);
+  updateShelfAndBin(now, dt);
   if (S.holo && S.generated && S.hands.length) {
     const handDepth = camera.position.distanceTo(controls.target);
     let count = 0;
@@ -4268,6 +4529,7 @@ document.addEventListener("keydown", (e) => {
       } else toast("Nothing is extracted", "", 1600);
     }
   }
+  else if (k === "h") toggleShelf();
   else if (k === "escape") {
     $("panel").hidden = true;
     document.body.classList.remove("panel-open");

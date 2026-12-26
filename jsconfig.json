@@ -28,6 +28,11 @@
     "static/scene/blueprints.js",
     "static/scene/diagnostic-shaders.js",
     "static/jarvis/controller.js",
-    "static/audio/stark-synth.js"
+    "static/audio/stark-synth.js",
+    "static/tracking/hand-physics.js",
+    "static/scene/kinetic-schema.js",
+    "static/scene/holo-shelf.js",
+    "static/scene/holo-bin.js",
+    "static/ui/shelf-overlay.js"
   ]
 }

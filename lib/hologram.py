@@ -51,10 +51,23 @@ GEOMETRY_DEFAULTS = {
     "ring": {"innerRadius": 0.36, "outerRadius": 0.5, "thetaSegments": 48},
     "tube": {"points": [[0, -0.4, 0], [0, 0.4, 0]], "radius": 0.05, "tubularSegments": 32},
     "lathe": {"points": [[0.1, 0], [0.5, 0.4], [0.1, 0.8]], "segments": 32},
+    "gear_ring": {"radius": 0.65, "tube": 0.08, "teeth": 24, "radialSegments": 8, "tubularSegments": 64},
+    "segmented_arc": {
+        "innerRadius": 0.42, "outerRadius": 0.62, "thetaSegments": 40,
+        "phiSegments": 1, "thetaStart": 0.0, "thetaLength": 4.398,
+    },
+    "turbine_blade_array": {"radius": 0.85, "height": 0.35, "blades": 16, "hubRadius": 0.2},
+    "piston_rod": {"radius": 0.06, "height": 1.0, "radialSegments": 16},
+    "conduit_tube": {"points": [[0, -0.4, 0], [0, 0.4, 0]], "radius": 0.05, "tubularSegments": 32},
+    "beveled_plate": {"width": 0.8, "height": 0.5, "depth": 0.12},
+    "gyro_gimbal": {"radius": 0.8, "tube": 0.05, "radialSegments": 12, "tubularSegments": 64},
+    "octa_core": {"radius": 0.55, "detail": 0},
+    "holo_ring": {"radius": 0.75, "tube": 0.02, "radialSegments": 8, "tubularSegments": 64},
+    "capsule": {"radius": 0.3, "length": 0.8, "capSegments": 8, "radialSegments": 16},
 }
 GEOMETRY_TYPES = tuple(GEOMETRY_DEFAULTS)
 ROLES = ("core", "shell", "ring", "conduit", "strut", "emitter", "hud")
-ANIMATIONS = ("spin", "orbit", "pulse", "bob")
+ANIMATIONS = ("spin", "orbit", "pulse", "bob", "oscillate", "energyFlow")
 AXES = ("x", "y", "z")
 
 PARAM_RANGES = {
@@ -65,7 +78,10 @@ PARAM_RANGES = {
     "widthSegments": (3, 48, True), "heightSegments": (3, 32, True),
     "radialSegments": (3, 48, True), "tubularSegments": (8, 96, True),
     "thetaSegments": (8, 64, True), "segments": (3, 64, True),
-    "detail": (0, 2, True),
+    "detail": (0, 2, True), "teeth": (6, 64, True), "blades": (3, 48, True),
+    "hubRadius": (0.02, 2.0, False), "length": (0.0, 6.0, False),
+    "capSegments": (2, 24, True), "phiSegments": (1, 8, True),
+    "thetaStart": (-math.tau, math.tau, False), "thetaLength": (0.05, math.tau, False),
 }
 
 VFX_DEFAULTS = {
@@ -178,7 +194,7 @@ def _geometry(raw):
     for name, default in GEOMETRY_DEFAULTS[gtype].items():
         if name == "points":
             pts = params_in.get("points")
-            width = 3 if gtype == "tube" else 2
+            width = 3 if gtype in ("tube", "conduit_tube") else 2
             clean = []
             if isinstance(pts, list):
                 for point in pts[:32]:
@@ -192,7 +208,7 @@ def _geometry(raw):
         fallback = default
         params[name] = _int(params_in.get(name), fallback, lo, hi) if whole \
             else round(_num(params_in.get(name), fallback, lo, hi), 4)
-    if gtype == "ring" and params["outerRadius"] <= params["innerRadius"]:
+    if gtype in ("ring", "segmented_arc") and params["outerRadius"] <= params["innerRadius"]:
         params["outerRadius"] = round(params["innerRadius"] + 0.1, 4)
     if gtype == "torus":
         params["tube"] = min(params["tube"], params["radius"] * 0.9)
@@ -203,14 +219,26 @@ def _animation(raw):
     if not isinstance(raw, dict):
         return None
     atype = str(raw.get("type") or "").strip().lower()
+    if atype == "energyflow":
+        atype = "energyFlow"
     if atype not in ANIMATIONS:
         return None
     axis = str(raw.get("axis") or "y").strip().lower()
-    return {
+    anim = {
         "type": atype,
         "axis": axis if axis in AXES else "y",
         "speed": round(_num(raw.get("speed"), 1.0, 0.05, 4.0), 3),
     }
+    for key, fallback, low, high in (
+        ("amplitude", 0.12, 0.0, 2.0),
+        ("radius", 0.35, 0.0, 4.0),
+        ("phase", 0.0, -math.tau * 2, math.tau * 2),
+        ("minEmissive", 0.08, 0.0, 2.0),
+        ("maxEmissive", 0.65, 0.0, 3.0),
+    ):
+        if key in raw:
+            anim[key] = round(_num(raw.get(key), fallback, low, high), 3)
+    return anim
 
 
 def validate_blueprint(raw, fallback_title: str = "Untitled hologram") -> dict:
@@ -240,6 +268,8 @@ def validate_blueprint(raw, fallback_title: str = "Untitled hologram") -> dict:
         seen.add(pid)
         role = str(item.get("role") or "shell").strip().lower()
         position = _vec(item.get("position"), [0, 0, 0], -BOUND, BOUND)
+        part_rotation = _vec(item.get("rotation"), [0, 0, 0], -math.tau * 2, math.tau * 2)
+        part_scale = _vec(item.get("scale"), [1, 1, 1], 0.05, 12.0)
         explode = _vec(item.get("explodeVector"), [0, 0, 0], -8.0, 8.0)
         if explode == [0, 0, 0] and any(abs(value) > 0.05 for value in position):
             # a part placed off-centre should still separate in explode view
@@ -250,12 +280,18 @@ def validate_blueprint(raw, fallback_title: str = "Untitled hologram") -> dict:
             "parentId": None,
             "geometry": geometry,
             "position": position,
-            "rotation": _vec(item.get("rotation"), [0, 0, 0], -math.tau * 2, math.tau * 2),
-            "scale": _vec(item.get("scale"), [1, 1, 1], 0.05, 12.0),
+            "rotation": part_rotation,
+            "scale": part_scale,
             "explodeVector": explode,
             "role": role if role in ROLES else "shell",
             "animation": _animation(item.get("animation")),
             "telemetry": _text(item.get("telemetry"), MAX_TELEMETRY) or None,
+            "detachable": item.get("detachable") is not False,
+            "homeTransform": {
+                "position": list(position),
+                "rotation": list(part_rotation),
+                "scale": list(part_scale),
+            },
         }
         parent = item.get("parentId")
         if isinstance(parent, str) and parent.strip():
@@ -474,77 +510,104 @@ def parse_command(command: str, part_ids) -> dict | None:
 # --------------------------------------------------------------------------
 
 def local_blueprint(prompt: str = "") -> dict:
-    """The Arc Core: core, stator coils, counter-rotating gimbals, struts."""
+    """Offline Mk-85 assembly: 24 detachable, animated mechanical parts."""
     parts = [
         {
-            "id": "core", "name": "Arc Core", "role": "core",
-            "geometry": {"type": "icosahedron", "params": {"radius": 0.85, "detail": 1}},
-            "position": [0, 0.15, 0], "explodeVector": [0, 0, 0],
-            "animation": {"type": "pulse", "speed": 1.1},
-            "telemetry": "core · 42 MW",
+            "id": "core", "name": "Palladium Plasma Core", "role": "core",
+            "geometry": {"type": "octa_core", "params": {"radius": 0.68, "detail": 1}},
+            "position": [0, 0.12, 0], "explodeVector": [0, 0.25, 0],
+            "animation": {"type": "pulse", "axis": "y", "speed": 1.8, "minEmissive": 0.2, "maxEmissive": 1.1},
+            "telemetry": "core · 42 MW", "material": "ice",
         },
         {
-            "id": "core-shell", "name": "Containment Shell", "role": "shell",
-            "geometry": {"type": "sphere", "params": {"radius": 1.25, "widthSegments": 28, "heightSegments": 18}},
-            "position": [0, 0.15, 0], "scale": [1, 1, 1], "explodeVector": [0, 1.4, 0],
-            "telemetry": "shell · stable",
+            "id": "plasma-inner", "name": "Inner Plasma Globe", "role": "shell",
+            "geometry": {"type": "sphere", "params": {"radius": 0.94, "widthSegments": 24, "heightSegments": 16}},
+            "position": [0, 0.12, 0], "explodeVector": [0, 0.45, 0],
+            "animation": {"type": "oscillate", "axis": "y", "speed": 0.45, "amplitude": 0.04},
+            "telemetry": "plasma · stable", "material": "cyan",
         },
         {
-            "id": "gimbal-x", "name": "Gimbal X", "role": "ring",
-            "geometry": {"type": "torus", "params": {"radius": 1.7, "tube": 0.045, "radialSegments": 12, "tubularSegments": 72}},
-            "position": [0, 0.15, 0], "rotation": [HALF_PI, 0, 0],
-            "explodeVector": [0, 0.2, 0],
-            "animation": {"type": "spin", "axis": "y", "speed": 0.7},
-            "telemetry": "gimbal x · +0.7",
+            "id": "plasma-lens", "name": "Plasma Lens", "role": "emitter",
+            "geometry": {"type": "cylinder", "params": {"radiusTop": 0.38, "radiusBottom": 0.5, "height": 0.16, "radialSegments": 28}},
+            "position": [0, 0.12, 0.62], "rotation": [HALF_PI, 0, 0],
+            "explodeVector": [0, 0, 1.2], "telemetry": "lens · focus", "material": "white",
         },
         {
-            "id": "gimbal-y", "name": "Gimbal Y", "role": "ring",
-            "geometry": {"type": "torus", "params": {"radius": 1.95, "tube": 0.035, "radialSegments": 12, "tubularSegments": 72}},
-            "position": [0, 0.15, 0], "rotation": [0, 0, HALF_PI],
-            "explodeVector": [0, -0.2, 0],
-            "animation": {"type": "spin", "axis": "y", "speed": -0.55},
-            "telemetry": "gimbal y · −0.55",
+            "id": "gear-ring-a", "name": "Copper Gear Ring A", "role": "ring",
+            "geometry": {"type": "gear_ring", "params": {"radius": 1.18, "tube": 0.075, "teeth": 24, "radialSegments": 8, "tubularSegments": 72}},
+            "position": [0, 0.12, 0], "rotation": [HALF_PI, 0, 0],
+            "explodeVector": [0, 0.8, 0],
+            "animation": {"type": "spin", "axis": "z", "speed": 0.8},
+            "telemetry": "ring a · +0.8", "material": "amber",
         },
         {
-            "id": "base-ring", "name": "Base Ring", "role": "hud",
-            "geometry": {"type": "ring", "params": {"innerRadius": 2.15, "outerRadius": 2.3, "thetaSegments": 64}},
-            "position": [0, -1.35, 0], "rotation": [-HALF_PI, 0, 0],
+            "id": "gear-ring-b", "name": "Counter Ring B", "role": "ring",
+            "geometry": {"type": "holo_ring", "params": {"radius": 1.46, "tube": 0.022, "radialSegments": 8, "tubularSegments": 80}},
+            "position": [0, 0.12, 0], "rotation": [0, 0, HALF_PI],
             "explodeVector": [0, -0.8, 0],
-            "telemetry": "base · locked",
+            "animation": {"type": "spin", "axis": "z", "speed": -0.62},
+            "telemetry": "ring b · −0.62", "material": "ice",
+        },
+        {
+            "id": "gyro-x", "name": "Gyro Gimbal X", "role": "ring",
+            "geometry": {"type": "gyro_gimbal", "params": {"radius": 1.72, "tube": 0.04, "radialSegments": 10, "tubularSegments": 80}},
+            "position": [0, 0.12, 0], "rotation": [0.45, 0.2, 0.1],
+            "explodeVector": [0.7, 0.3, 0.7],
+            "animation": {"type": "spin", "axis": "y", "speed": 0.42},
+            "telemetry": "gimbal x · +0.42", "material": "emerald",
+        },
+        {
+            "id": "gyro-y", "name": "Gyro Gimbal Y", "role": "ring",
+            "geometry": {"type": "gyro_gimbal", "params": {"radius": 1.94, "tube": 0.03, "radialSegments": 10, "tubularSegments": 80}},
+            "position": [0, 0.12, 0], "rotation": [-0.4, 0.6, 0.2],
+            "explodeVector": [-0.7, -0.3, 0.7],
+            "animation": {"type": "spin", "axis": "x", "speed": -0.36},
+            "telemetry": "gimbal y · −0.36", "material": "cyan",
+        },
+        {
+            "id": "arc-segment", "name": "Segmented Containment Arc", "role": "ring",
+            "geometry": {"type": "segmented_arc", "params": {"innerRadius": 2.02, "outerRadius": 2.2, "thetaSegments": 48, "thetaStart": 0.3, "thetaLength": 4.7}},
+            "position": [0, 0.12, 0], "rotation": [-HALF_PI, 0, 0],
+            "explodeVector": [0, 1.2, 0],
+            "animation": {"type": "spin", "axis": "z", "speed": -0.28},
+            "telemetry": "arc · 98%", "material": "white",
+        },
+        {
+            "id": "housing-back", "name": "Housing Backplate", "role": "shell",
+            "geometry": {"type": "cylinder", "params": {"radiusTop": 1.82, "radiusBottom": 1.95, "height": 0.22, "radialSegments": 40}},
+            "position": [0, -0.14, -0.28], "rotation": [HALF_PI, 0, 0],
+            "explodeVector": [0, 0, -1.2], "telemetry": "housing · 98%", "material": "ice",
         },
     ]
-    for index, angle in enumerate((0.0, math.tau / 3, 2 * math.tau / 3)):
+    for index in range(12):
+        angle = (index / 12) * math.tau
         parts.append({
-            "id": f"coil-{index + 1}", "name": f"Stator Coil {index + 1}", "role": "conduit",
-            "geometry": {"type": "cylinder", "params": {"radiusTop": 0.16, "radiusBottom": 0.24, "height": 1.5, "radialSegments": 18}},
-            "position": [round(math.cos(angle) * 1.15, 3), 0.15, round(math.sin(angle) * 1.15, 3)],
-            "explodeVector": [round(math.cos(angle) * 1.9, 3), 0.6, round(math.sin(angle) * 1.9, 3)],
-            "animation": {"type": "bob", "axis": "y", "speed": 0.8},
-            "telemetry": f"coil {index + 1} · 12 kV",
-        })
-    for index, (x, z) in enumerate(((1.9, 1.9), (-1.9, 1.9), (-1.9, -1.9), (1.9, -1.9))):
-        parts.append({
-            "id": f"strut-{index + 1}", "name": f"Outer Strut {index + 1}", "role": "strut",
-            "geometry": {"type": "box", "params": {"width": 0.14, "height": 3.2, "depth": 0.14}},
-            "position": [x, -0.15, z], "rotation": [0, math.atan2(x, z), 0],
-            "explodeVector": [x * 0.8, 0, z * 0.8],
-            "telemetry": "strut · 98%",
+            "id": f"coil-{index + 1}", "name": f"Palladium Coil {index + 1:02d}", "role": "conduit",
+            "geometry": {"type": "piston_rod", "params": {"radius": 0.075, "height": 0.64, "radialSegments": 14}},
+            "position": [round(math.cos(angle) * 1.35, 3), 0.12, round(math.sin(angle) * 1.35, 3)],
+            "rotation": [0, -angle, 0],
+            "explodeVector": [round(math.cos(angle) * 1.9, 3), 0.3, round(math.sin(angle) * 1.9, 3)],
+            "animation": {
+                "type": "energyFlow" if index % 3 == 0 else "oscillate",
+                "axis": "y", "speed": 0.65 + (index % 4) * 0.12, "amplitude": 0.08,
+            },
+            "telemetry": f"coil {index + 1} · 12 kV", "material": "amber" if index % 2 else "white",
         })
     for index, (x, z) in enumerate(((2.5, 0), (-2.5, 0))):
         parts.append({
-            "id": f"emitter-{index + 1}", "name": f"Emitter {index + 1}", "role": "emitter",
-            "geometry": {"type": "cone", "params": {"radius": 0.26, "height": 0.7, "radialSegments": 20}},
-            "position": [x, 1.1, z], "rotation": [0, 0, x > 0 and -1.2 or 1.2],
+            "id": f"emitter-{index + 1}", "name": f"Emitter Node {index + 1}", "role": "emitter",
+            "geometry": {"type": "octa_core", "params": {"radius": 0.28, "detail": 1}},
+            "position": [x, 1.1, z],
             "explodeVector": [x * 1.1, 1.2, 0],
-            "animation": {"type": "pulse", "speed": 1.4},
-            "telemetry": "emitter · sync",
+            "animation": {"type": "orbit", "axis": "y", "radius": 0.26, "speed": 0.7 + index * 0.15},
+            "telemetry": "emitter · sync", "material": "emerald",
         })
-    title = _text(prompt, 40) or "Arc Core"
+    title = _text(prompt, 40) or "Mk-85 Arc Reactor"
     return validate_blueprint({
         "title": title.title(),
         "scale": 1.0,
-        "summary": "Arc Core: a counter-rotating containment gimbal around a pulsed icosahedral core.",
-        "voiceLine": "Arc Core online.",
+        "summary": "Mk-85 reactor: counter-rotating containment rings, twelve individually detachable coils and a pulsing plasma core.",
+        "voiceLine": "Mk-85 Arc Reactor online. All twenty-four parts nominal.",
         "parts": parts,
     })
 
@@ -553,13 +616,14 @@ def local_blueprint(prompt: str = "") -> dict:
 # prompts (static and first: prompt caching keys off the prefix)
 # --------------------------------------------------------------------------
 
-BLUEPRINT_SYSTEM = """You are the BLUEPRINT ARCHITECT for Air3D, a volumetric hologram
-renderer. You receive a short description of an object (and optionally a summary
-of an air sketch) and return ONE JSON scene graph. The renderer can only build the
-geometry types listed below, so design within them.
+BLUEPRINT_SYSTEM = """You are the KINETIC MECHANICAL ARCHITECT for Jyro, a Stark-industry
+holographic workbench. You receive a short description (and optionally a sketch
+summary) and return ONE JSON assembly. The renderer can only build the geometry
+types below, so design within them. Every part is individually detachable and
+finger-lockable, so the assembly must read as a real machine when separated.
 
 Coordinate space: x right, y up, z toward the viewer, origin at the model centre,
-model fits inside +/-6 units.
+model fits inside +/-6 units. Keep the body inside +/-3.5.
 
 Return JSON only, exactly this shape:
 {
@@ -570,16 +634,17 @@ Return JSON only, exactly this shape:
   "parts": [
     {
       "id": "unique-slug",
-      "name": "Human name",
+      "name": "Human engineering name",
       "parentId": "optional parent id",
-      "geometry": {"type": "box|sphere|cylinder|cone|torus|octahedron|icosahedron|ring|tube|lathe", "params": {}},
+      "geometry": {"type": "...", "params": {}},
       "position": [x, y, z],
       "rotation": [x, y, z],
       "scale": [x, y, z],
       "explodeVector": [x, y, z],
       "role": "core|shell|ring|conduit|strut|emitter|hud",
-      "animation": {"type": "spin|orbit|pulse|bob", "axis": "x|y|z", "speed": 0.1-3},
-      "telemetry": "short label, at most 5 words"
+      "animation": {"type": "spin|oscillate|orbit|pulse|energyFlow|bob", "axis": "x|y|z", "speed": 0.1-3, "amplitude": 0-2, "radius": 0-4, "phase": -6.28-6.28, "minEmissive": 0-2, "maxEmissive": 0-3},
+      "telemetry": "short label, at most 5 words",
+      "detachable": true
     }
   ]
 }
@@ -592,24 +657,36 @@ Geometry params (only these keys are read):
 - torus: radius, tube, radialSegments, tubularSegments
 - octahedron / icosahedron: radius, detail
 - ring: innerRadius, outerRadius, thetaSegments
-- tube: points [[x,y,z],...], radius, tubularSegments
+- tube / conduit_tube: points [[x,y,z],...], radius, tubularSegments
 - lathe: points [[radius,y],...], segments
+- gear_ring: radius, tube, teeth, radialSegments, tubularSegments
+- segmented_arc: innerRadius, outerRadius, thetaSegments, thetaStart, thetaLength
+- turbine_blade_array: radius, height, blades, hubRadius
+- piston_rod: radius, height, radialSegments
+- beveled_plate: width, height, depth
+- gyro_gimbal: radius, tube, radialSegments, tubularSegments
+- octa_core: radius, detail
+- holo_ring: radius, tube, radialSegments, tubularSegments
+- capsule: radius, length, capSegments, radialSegments
 
-Rules:
-- 14 to 36 parts. Build ONE coherent machine or object, not a pile.
-- Start with a clear primary silhouette, then secondary volumes, then small
-  greebles. Never answer with a single sphere, cube or cylinder.
-- A core at the centre, a shell or rings around it, conduits and struts connecting
-  outward, emitters or hud elements as accents.
-- Keep positions inside +/-3.5 units and scales between 0.05 and 2.5 so the
-  auto-framer keeps small details visible. Use scale near 1.0 for the body.
-- Vary geometry: pair curved shells with boxy struts, use tube for conduits and
-  lathe for nozzles or caps. At least three distinct silhouette layers.
+Design rules:
+- 14 to 24 named, individually detachable sub-parts. NEVER return 3-5 boxes.
+- Build an Iron-Man-caliber assembly with a clear primary silhouette, then
+  secondary volumes, then small greebles: core, concentric rings, struts,
+  blades/fins, outer armor plates, conduits, orbiting modules.
+- At least 50% of the parts MUST have a real animation track. Use:
+  spin for counter-rotating rings/turbines/rotors; oscillate for pistons/vents/
+  floating armor; orbit for emitter drones; pulse for energy cores; energyFlow
+  for conduits and light bands.
+- Give every part a non-zero explodeVector pointing away from the centre, so
+  explode view separates every part along its engineering vector.
+- Counter-rotate paired rings with opposite spin speeds. Use phase offsets so a
+  set of blades does not move in lockstep.
+- Vary geometry: pair curved shells with boxy struts, use conduit_tube for
+  conduits and lathe for nozzles or caps. At least three distinct silhouette layers.
 - Use parentId only when a part should inherit another part's transform.
-- Give every part an explodeVector pointing away from the centre so an explode
-  view separates cleanly. Rings explode along their axis.
-- Counter-rotate paired rings with opposite spin speeds.
 - Telemetry labels are short and mechanical: "core · 42 MW", "gimbal · +0.7".
+- Set detachable true on every part.
 - Never emit prose, markdown, code or a JavaScript expression. JSON only."""
 
 VFX_SYSTEM = """You are the VFX DIRECTOR for Air3D, a volumetric hologram renderer.

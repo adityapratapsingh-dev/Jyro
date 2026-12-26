@@ -12,14 +12,17 @@ import {
 const GEOMETRY = new Set([
   "box", "sphere", "cylinder", "cone", "torus",
   "octahedron", "icosahedron", "ring", "tube", "lathe",
+  "gear_ring", "segmented_arc", "turbine_blade_array", "piston_rod",
+  "conduit_tube", "beveled_plate", "gyro_gimbal", "octa_core",
+  "holo_ring", "capsule",
 ]);
 
-test("hero library ships three coherent 15-25 part assemblies", () => {
-  assert.deepEqual(blueprintNames().sort(), ["gauntlet", "reactor", "turbofan"]);
-  assert.equal(HERO_BLUEPRINT_LIST.length, 3);
+test("hero library ships four coherent 18-24 part assemblies", () => {
+  assert.deepEqual(blueprintNames().sort(), ["gauntlet", "gyro", "reactor", "turbofan"]);
+  assert.equal(HERO_BLUEPRINT_LIST.length, 4);
   for (const name of blueprintNames()) {
     const blueprint = HERO_BLUEPRINTS[name];
-    assert.ok(blueprint.parts.length >= 15 && blueprint.parts.length <= 25,
+    assert.ok(blueprint.parts.length >= 18 && blueprint.parts.length <= 24,
       `${name} has ${blueprint.parts.length} parts`);
     const ids = new Set();
     for (const part of blueprint.parts) {
@@ -30,6 +33,9 @@ test("hero library ships three coherent 15-25 part assemblies", () => {
     }
     assert.match(blueprint.title, /\w/);
     assert.match(blueprint.voiceLine, /\w/);
+    const animated = blueprint.parts.filter((part) => part.animation).length;
+    assert.ok(animated >= Math.ceil(blueprint.parts.length / 2),
+      `${name} only ${animated}/${blueprint.parts.length} animated`);
   }
 });
 

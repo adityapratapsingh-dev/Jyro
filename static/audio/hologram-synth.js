@@ -173,6 +173,60 @@ export class HologramSynth {
     this._tone({ type: "triangle", from: 2600, to: 900, gain: 0.03, ms: 180 });
   }
 
+  /* Soft hydraulic rail slide when the storage shelf reveals. */
+  shelfSlide(open = true) {
+    if (!this._ready()) return;
+    if (!this.noise) this.noise = this._makeNoise();
+    const now = this.ctx.currentTime;
+    const source = this.ctx.createBufferSource();
+    source.buffer = this.noise;
+    const band = this.ctx.createBiquadFilter();
+    band.type = "lowpass";
+    band.Q.value = 0.9;
+    band.frequency.setValueAtTime(open ? 320 : 760, now);
+    band.frequency.exponentialRampToValueAtTime(open ? 760 : 320, now + 0.32);
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.exponentialRampToValueAtTime(0.022, now + 0.05);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.36);
+    source.connect(band);
+    band.connect(env);
+    env.connect(this.master);
+    source.start(now);
+    source.stop(now + 0.38);
+    this._tone({ type: "sine", from: open ? 180 : 260, to: open ? 260 : 180, gain: 0.02, ms: 240 });
+  }
+
+  /* Sharp amber-crimson disintegration sweep. */
+  vortexShatter() {
+    if (!this._ready()) return;
+    if (!this.noise) this.noise = this._makeNoise();
+    const now = this.ctx.currentTime;
+    const source = this.ctx.createBufferSource();
+    source.buffer = this.noise;
+    const band = this.ctx.createBiquadFilter();
+    band.type = "bandpass";
+    band.Q.value = 2.2;
+    band.frequency.setValueAtTime(2600, now);
+    band.frequency.exponentialRampToValueAtTime(180, now + 0.42);
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.exponentialRampToValueAtTime(0.09, now + 0.012);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.46);
+    source.connect(band);
+    band.connect(env);
+    env.connect(this.master);
+    source.start(now);
+    source.stop(now + 0.48);
+    this._tone({ type: "sawtooth", from: 440, to: 54, gain: 0.035, ms: 380 });
+  }
+
+  /* Crisp magnetic lock when a part snaps into its ghost socket. */
+  socketLock() {
+    this._tone({ type: "triangle", from: 880, to: 1320, gain: 0.045, ms: 34 });
+    this._tone({ type: "sine", from: 140, to: 96, gain: 0.06, ms: 180, delay: 0.02 });
+  }
+
   /* Deep sub-bass magnetic lock. */
   reassemble() {
     this._tone({ type: "sine", from: 74, to: 48, gain: 0.12, ms: 430 });

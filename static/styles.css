@@ -914,3 +914,81 @@ body.ar-passthrough #stark-telemetry { border-left-color: rgba(168, 255, 143, 0.
   #jarvis-rail { display: none; }
   #stark-telemetry { display: none; }
 }
+
+/* --------------------------------------------------- holographic shelf */
+#holo-shelf {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 38;
+  width: 212px;
+  height: 100vh;
+  padding: 96px 12px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: linear-gradient(270deg, rgba(3, 10, 16, 0.3), rgba(3, 10, 16, 0.06) 72%, transparent);
+  border-left: 1px solid rgba(125, 249, 255, 0.1);
+  backdrop-filter: blur(2px);
+  transform: translateX(calc(100% - 2px));
+  transition: transform 0.36s cubic-bezier(0.2, 0.72, 0.2, 1), opacity 0.25s;
+  opacity: 0.72;
+  pointer-events: none;
+  font-family: var(--mono);
+}
+#holo-shelf.instant { transition: none; }
+#holo-shelf.open { transform: translateX(0); opacity: 1; pointer-events: auto; }
+.shelf-edge {
+  position: absolute;
+  left: 0;
+  top: 16vh;
+  width: 1px;
+  height: 68vh;
+  background: linear-gradient(180deg, transparent, rgba(125, 249, 255, 0.55), transparent);
+  box-shadow: 0 0 12px rgba(125, 249, 255, 0.32);
+  opacity: 0.65;
+}
+#holo-shelf.open .shelf-edge { opacity: 1; box-shadow: 0 0 20px rgba(125, 249, 255, 0.46); }
+.shelf-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  color: rgba(125, 249, 255, 0.52);
+  font-size: 8px;
+  letter-spacing: 0.2em;
+  border-bottom: 1px solid rgba(125, 249, 255, 0.1);
+  padding-bottom: 7px;
+}
+.shelf-head b { color: rgba(255, 179, 71, 0.66); font-weight: 500; }
+.shelf-bays { display: flex; flex-direction: column; gap: 7px; flex: 1; justify-content: center; }
+.holo-bay {
+  position: relative;
+  min-height: 64px;
+  border: 1px solid rgba(125, 249, 255, 0.13);
+  background: linear-gradient(90deg, rgba(125, 249, 255, 0.035), transparent);
+  color: rgba(226, 250, 255, 0.42);
+  text-align: left;
+  padding: 8px 10px 8px 16px;
+  cursor: default;
+  overflow: hidden;
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+}
+.holo-bay i {
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: rgba(125, 249, 255, 0.22);
+  box-shadow: 0 0 8px rgba(125, 249, 255, 0.18);
+}
+.holo-bay.occupied { color: rgba(125, 249, 255, 0.92); border-color: rgba(125, 249, 255, 0.4); cursor: pointer; }
+.holo-bay.occupied:hover { background: rgba(125, 249, 255, 0.09); border-color: var(--cyan); }
+.bay-label { display: block; font-size: 7.5px; letter-spacing: 0.18em; opacity: 0.52; }
+.bay-name { display: block; margin-top: 6px; font-size: 9px; letter-spacing: 0.06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.holo-bay.occupied .bay-name { color: var(--cyan); text-shadow: 0 0 10px rgba(125, 249, 255, 0.32); }
+#rail-undo:disabled { opacity: 0.3; cursor: default; }
+@media (max-width: 720px) {
+  #holo-shelf { width: 164px; padding-top: 78px; }
+  .holo-bay { min-height: 50px; }
+}
