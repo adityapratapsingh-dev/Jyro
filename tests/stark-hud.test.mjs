@@ -106,3 +106,23 @@ test("audio: the synth is a safe no-op without a browser AudioContext", () => {
   assert.equal(synth.enabled, false);
   assert.equal(synth.toggle(), true);
 });
+
+test("StarkHUD aim reticle draws idle, hover, and lock states", () => {
+  const hud = new StarkHUD();
+  const labels = [];
+  const ctx = {
+    save() {}, restore() {}, translate() {}, beginPath() {}, arc() {},
+    stroke() {}, moveTo() {}, lineTo() {}, fill() {},
+    fillText(text) { labels.push(text); },
+    font: "", textAlign: "", globalAlpha: 1, strokeStyle: "", fillStyle: "", lineWidth: 1,
+  };
+  hud.setAimReticle({ x: 10, y: 20, state: "idle", label: "Core" });
+  hud._drawAimReticle(ctx, 0);
+  assert.deepEqual(labels, [], "idle keeps the reticle unlabelled");
+  hud.setAimReticle({ x: 10, y: 20, state: "hover", label: "Core" });
+  hud._drawAimReticle(ctx, 0);
+  assert.equal(labels.pop(), "Core");
+  hud.setAimReticle({ x: 10, y: 20, state: "lock", label: "Wing" });
+  hud._drawAimReticle(ctx, 0);
+  assert.equal(labels.pop(), "Wing");
+});

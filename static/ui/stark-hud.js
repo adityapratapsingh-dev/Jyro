@@ -80,6 +80,7 @@ export class StarkHUD {
     this._poseKey = "";
     this.callout = null;
     this.reticle = null;
+    this.aimReticle = null;
     this.scrub = null;
     this.beam = null;
     this.caliper = null;
@@ -130,6 +131,10 @@ export class StarkHUD {
 
   setReticle(info) {
     this.reticle = info || null;
+  }
+
+  setAimReticle(info) {
+    this.aimReticle = info || null;
   }
 
   setBeam(info) {
@@ -232,6 +237,7 @@ export class StarkHUD {
     if (this.beam) this._drawBeam(ctx);
     if (this.callout) this._drawCallout(ctx);
     if (this.reticle) this._drawReticle(ctx, now);
+    if (this.aimReticle) this._drawAimReticle(ctx, now);
     if (this.fingertips.length) this._drawFingertips(ctx, now);
     if (this.caliper) this._drawCaliper(ctx);
     if (this.scrub) this._drawScrub(ctx, width);
@@ -360,6 +366,61 @@ export class StarkHUD {
       ctx.font = "600 9px 'JetBrains Mono', monospace";
       ctx.textAlign = "left";
       ctx.fillText(r.snap, 12, -r.radius - 10);
+    }
+    ctx.restore();
+  }
+
+  _drawAimReticle(ctx, now) {
+    const aim = this.aimReticle;
+    if (!aim) return;
+    const state = aim.state || "idle";
+    const pulse = 0.78 + 0.12 * Math.sin(now / 260);
+    const radius = state === "lock" ? 10 : state === "hover" ? 14 : 22;
+    const color = state === "lock" ? "#e9ffff" : state === "hover" ? "#bffcff" : "rgba(127, 252, 255, 0.78)";
+    ctx.save();
+    ctx.translate(aim.x, aim.y);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = state === "idle" ? pulse : 1;
+    ctx.lineWidth = state === "lock" ? 2.2 : state === "hover" ? 1.7 : 1;
+    if (state === "lock") {
+      ctx.beginPath();
+      ctx.arc(0, 0, radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, radius + 4, -0.55, 0.55);
+      ctx.arc(0, 0, radius + 4, Math.PI - 0.55, Math.PI + 0.55);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-radius, 0);
+      ctx.lineTo(radius, 0);
+      ctx.moveTo(0, -radius);
+      ctx.lineTo(0, radius);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, 0, radius, 0, Math.PI * 2);
+      ctx.stroke();
+      for (let i = 0; i < 4; i += 1) {
+        const a = (i / 4) * Math.PI * 2;
+        const inner = radius + 3;
+        const outer = inner + (state === "hover" ? 7 : 5);
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * inner, Math.sin(a) * inner);
+        ctx.lineTo(Math.cos(a) * outer, Math.sin(a) * outer);
+        ctx.stroke();
+      }
+      if (state === "hover") {
+        ctx.beginPath();
+        ctx.arc(0, 0, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    if (aim.label && state !== "idle") {
+      ctx.font = "600 9px 'JetBrains Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.globalAlpha = 0.92;
+      ctx.fillText(String(aim.label).slice(0, 32), 0, -radius - 12);
     }
     ctx.restore();
   }

@@ -16,6 +16,7 @@ import {
   createLandmarkFilter, createPoseInterpolator, GestureStateMachine, GESTURES, KineticInertia,
 } from "./tracking/precision-filter.js";
 import { handBasis, handWorldMatrix, fingerCurlAngles } from "./tracking/hand-physics.js";
+import { HandFilter } from "./tracking/handFilter.js";
 import { getHeroBlueprint, HERO_BLUEPRINT_LIST } from "./scene/blueprints.js";
 import {
   DIAGNOSTIC_MODES, nextDiagnosticMode, caliperPoints,
@@ -164,6 +165,7 @@ const S = {
     hovered: null,
     selected: null,
     callout: null,
+    aim: { x: 0, y: 0, state: "idle", label: "" },
     mode: "ORBIT",
     lastHudAt: 0,
     voiceEdit: false,
@@ -347,6 +349,8 @@ function normToWorld(nx, ny, z) {
 S.stark.manipulator = new StarkManipulator({
   camera,
   canvas: glCanvas,
+  scene,
+  modelRoot: modelGroup,
   callbacks: {
     onHover: starkHover,
     onGrab: starkGrab,
@@ -1109,6 +1113,8 @@ function trackerFor(label) {
   if (!tracker) {
     tracker = {
       filter: createLandmarkFilter(),
+      handFilter: new HandFilter(),
+      handFrame: null,
       machine: new GestureStateMachine(),
       interpolator: createPoseInterpolator({ maxExtrapolationMs: 55 }),
       worldFilter: createLandmarkFilter({ minCutoff: 1.5, beta: 0.02, dCutoff: 1.2 }),
@@ -1167,6 +1173,7 @@ function trackHands() {
         const pose = tracker.filter.filter(entry.lm, now);
         tracker.interpolator.push(pose, now);
         const worldSource = entry.world || entry.lm;
+        tracker.handFrame = tracker.handFilter.update(entry.lm, worldSource, now);
         if (!tracker.worldSeeded) {
           tracker.worldFilter.reset(worldSource);
           tracker.worldSeeded = true;
@@ -1595,8 +1602,11 @@ const telemetryInput = { confidence: 0, mode: "ORBIT", fps: 0 };
 function makeStarkHand() {
   return {
     present: false, lm: null, gesture: "", label: "", screenX: 0, screenY: 0, wristX: 0, wristY: 0,
+    indexX: 0, indexY: 0, ndcX: 0, ndcY: 0, pinching: false, pinchStarted: false,
+    pinchReleased: false, palmScale: 1,
     worldLm: null, curl: null, pinchDistance: 9,
     handPos: new THREE.Vector3(), handMatrix: new THREE.Matrix4(),
+    handQuat: new THREE.Quaternion(), hasHandQuat: false,
   };
 }
 const starkRight = makeStarkHand();
@@ -1620,20 +1630,34 @@ function fillStarkHand(target, key, now) {
   target.worldLm = worldPose;
   target.label = key;
   target.gesture = tracker.machine.update(pose);
+  const handFrame = tracker.handFrame;
   const r = videoRect();
-  target.screenX = r.x + (1 - pose[8].x) * r.w;
-  target.screenY = r.y + pose[8].y * r.h;
+  target.indexX = r.x + (1 - pose[8].x) * r.w;
+  target.indexY = r.y + pose[8].y * r.h;
   target.wristX = r.x + (1 - pose[0].x) * r.w;
   target.wristY = r.y + pose[0].y * r.h;
-  target.pinchDistance = dist2(pose[4], pose[8]) / Math.max(dist2(pose[0], pose[9]), 0.02);
+  target.pinching = handFrame ? handFrame.pinching : target.gesture === "PINCH_GRAB";
+  target.pinchStarted = !!handFrame?.pinchStarted;
+  target.pinchReleased = !!handFrame?.pinchReleased;
+  target.palmScale = handFrame?.palmScale || 1;
+  target.pinchDistance = handFrame?.pinchRatio
+    ?? dist2(pose[4], pose[8]) / Math.max(dist2(pose[0], pose[9]), 0.02);
   target.curl = fingerCurlAngles(worldPose?.[5] ? worldPose : pose);
+  target.ndcX = handFrame?.ndcX ?? ((1 - (pose[4].x + pose[8].x) * 0.5) * 2 - 1);
+  target.ndcY = handFrame?.ndcY ?? (-(((pose[4].y + pose[8].y) * 0.5) * 2 - 1));
+  if (handFrame?.quaternion) {
+    target.handQuat.copy(handFrame.quaternion);
+    target.hasHandQuat = true;
+  }
 
   // The rigid anchor sits midway between thumb and index tips, not on the
   // wrist: that is the point the user perceives as "between my fingers".
-  const ax = (pose[4].x + pose[8].x) * 0.5;
-  const ay = (pose[4].y + pose[8].y) * 0.5;
+  const ax = handFrame?.midpoint?.x ?? (pose[4].x + pose[8].x) * 0.5;
+  const ay = handFrame?.midpoint?.y ?? (pose[4].y + pose[8].y) * 0.5;
   const px = r.x + (1 - ax) * r.w;
   const py = r.y + ay * r.h;
+  target.screenX = px;
+  target.screenY = py;
   const width = glCanvas.clientWidth || 1;
   const height = glCanvas.clientHeight || 1;
   const depth = camera.position.distanceTo(controls.target);
@@ -1684,6 +1708,7 @@ function processStark(now, dt) {
     hud.closeMenu();
     hud.setCallout(null);
     hud.setReticle(null);
+    hud.setAimReticle(null);
     hud.setScrub(null);
     hud.setBeam(null);
     return;
@@ -1695,7 +1720,7 @@ function processStark(now, dt) {
       && starkRight.present && starkRight.screenX > shelfWidth * 0.9) {
     shelfUi.reveal(true);
   }
-  if (starkRight.present && starkRight.gesture === "PINCH_GRAB" && !manipulator.grab
+  if (starkRight.present && starkRight.pinching && !manipulator.grab
       && shelfUi.revealed) {
     const bay = shelfUi.hitTest(starkRight.screenX, starkRight.screenY);
     if (bay >= 0 && shelf.state.has(bay)) retrieveFromShelf(bay);
@@ -1715,6 +1740,19 @@ function processStark(now, dt) {
   S.stark.selected = state.selected;
   hud.setBeam(state.beam);
 
+  if (starkRight.present) {
+    const aimPart = manipulator.grab?.part
+      || (manipulator.hoveredId ? findPart(S.compiled, manipulator.hoveredId) : null);
+    S.stark.aim.x = starkRight.screenX;
+    S.stark.aim.y = starkRight.screenY;
+    S.stark.aim.state = manipulator.grab ? "lock" : aimPart ? "hover" : "idle";
+    S.stark.aim.label = aimPart?.holder?.userData?.partName
+      || aimPart?.holder?.userData?.name || aimPart?.id || "";
+    hud.setAimReticle(S.stark.aim);
+  } else {
+    hud.setAimReticle(null);
+  }
+
   const wrist = radialInput.wrist;
   if (starkLeft.present) {
     wrist.x = starkLeft.wristX;
@@ -1723,10 +1761,10 @@ function processStark(now, dt) {
   radialInput.wrist = starkLeft.present ? wrist : null;
   radialInput.leftGesture = starkLeft.gesture;
   if (starkRight.present) {
-    radialInput.index.x = starkRight.screenX;
-    radialInput.index.y = starkRight.screenY;
+    radialInput.index.x = starkRight.indexX;
+    radialInput.index.y = starkRight.indexY;
   }
-  radialInput.indexGesture = starkRight.gesture;
+  radialInput.indexGesture = starkRight.pinching ? "PINCH_GRAB" : starkRight.gesture;
   radialInput.now = now;
   const action = hud.updateRadial(radialInput);
   radialInput.wrist = wrist;
@@ -2913,6 +2951,7 @@ function setHolo(on) {
     setSlice(false);
     setReveal(1);
     if (S.compiled) {
+      S.stark.manipulator?.reattachAll();
       disposeGroup(modelGroup);
       S.compiled = null;
       S.stark.manipulator?.clear();
@@ -2947,6 +2986,7 @@ function buildModel(spec, { fly = true } = {}) {
   S.legacySpec = spec;
   S.compiled = null;
   S.pops = [];
+  S.stark.manipulator?.reattachAll();
   disposeGroup(modelGroup);
   modelGroup.position.set(0, 0, 0);
   modelGroup.rotation.set(0, 0, 0);
@@ -3096,6 +3136,7 @@ function clearModelView() {
   shelfUi.reveal(false);
   shelfUi.update(shelf.state);
   binState.clear();
+  S.stark.manipulator?.reattachAll();
   disposeGroup(modelGroup);
   S.compiled = null;
   S.generated = false;
@@ -3135,6 +3176,7 @@ function loadHologram(blueprint, vfx, {
   enableHolo();
   S.isolateRestore?.();
   S.isolateRestore = null;
+  S.stark.manipulator?.reattachAll();
   disposeGroup(modelGroup);
   S.pops = [];
   S.explode = S.explodeTarget;
@@ -3660,6 +3702,7 @@ function backToDrawing() {
   S.stark.hud.setCallout(null);
   S.stark.hud.setReticle(null);
   S.stark.hud.setBeam(null);
+  S.stark.manipulator?.reattachAll();
   disposeGroup(modelGroup);
   S.pops = [];
   S.spec = null;

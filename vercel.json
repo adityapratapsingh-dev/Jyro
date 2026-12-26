@@ -89,6 +89,10 @@
       "destination": "/static/tracking/hand-physics.js"
     },
     {
+      "source": "/tracking/handFilter.js",
+      "destination": "/static/tracking/handFilter.js"
+    },
+    {
       "source": "/scene/holo-shelf.js",
       "destination": "/static/scene/holo-shelf.js"
     },
@@ -140,7 +144,7 @@
       ]
     },
     {
-      "source": "/(patch-apply.js|tracking/precision-filter.js|tracking/stark-engine.js|tracking/hand-physics.js|scene/manip-math.js|scene/stark-manipulator.js|scene/blueprints.js|scene/diagnostic-shaders.js|scene/holo-shelf.js|scene/holo-shelf-view.js|scene/holo-bin.js|scene/holo-bin-view.js|scene/kinetic-schema.js|ui/stark-hud.js|ui/shelf-overlay.js|audio/hologram-synth.js|audio/stark-synth.js|jarvis/controller.js)",
+      "source": "/(patch-apply.js|tracking/precision-filter.js|tracking/stark-engine.js|tracking/hand-physics.js|tracking/handFilter.js|scene/manip-math.js|scene/stark-manipulator.js|scene/blueprints.js|scene/diagnostic-shaders.js|scene/holo-shelf.js|scene/holo-shelf-view.js|scene/holo-bin.js|scene/holo-bin-view.js|scene/kinetic-schema.js|ui/stark-hud.js|ui/shelf-overlay.js|audio/hologram-synth.js|audio/stark-synth.js|jarvis/controller.js)",
       "headers": [
         {
           "key": "Cache-Control",

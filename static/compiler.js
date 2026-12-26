@@ -515,6 +515,21 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
   for (const part of parts) {
     const data = part.holder.userData;
     const ghost = data.ghost;
+    const homeParent = part.holder.parent || group;
+    data.homeParent = homeParent;
+    data.homePosition = new THREE.Vector3().fromArray(data.homeTransform.position);
+    data.homeQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+      data.homeTransform.rotation[0], data.homeTransform.rotation[1], data.homeTransform.rotation[2], "YXZ"
+    ));
+    data.homeScale = new THREE.Vector3().fromArray(data.homeTransform.scale);
+    part.mesh.userData.homeTransform = {
+      homeParent,
+      position: data.homePosition,
+      quaternion: data.homeQuaternion,
+      scale: data.homeScale,
+    };
+    part.mesh.userData.ghostMesh = ghost;
+    part.mesh.userData.detachable = data.detachable;
     if (!ghost) continue;
     ghost.position.fromArray(data.homeTransform.position);
     ghost.rotation.order = "YXZ";
@@ -522,7 +537,7 @@ export function compileBlueprint(blueprint, { vfx = DEFAULT_VFX, preset = "cyan"
       data.homeTransform.rotation[0], data.homeTransform.rotation[1], data.homeTransform.rotation[2]
     );
     ghost.scale.fromArray(data.homeTransform.scale);
-    (part.holder.parent || group).add(ghost);
+    homeParent.add(ghost);
   }
 
   group.updateMatrixWorld(true);
