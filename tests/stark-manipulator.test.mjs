@@ -17,7 +17,7 @@ globalThis.document ??= {
   },
 };
 
-function buildRig() {
+function buildRig(callbacks = {}) {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(46, 800 / 600, 0.1, 100);
   camera.position.set(0, 0, 7);
@@ -41,7 +41,7 @@ function buildRig() {
   scene.updateMatrixWorld(true);
   const canvas = { clientWidth: 800, clientHeight: 600 };
   const manipulator = new StarkManipulator({
-    camera, canvas, scene, modelRoot: compiled.group,
+    camera, canvas, scene, modelRoot: compiled.group, callbacks,
   });
   manipulator.setCompiled(compiled);
   return { scene, camera, canvas, compiled, manipulator };
@@ -126,4 +126,32 @@ test("release near the socket returns the part home and reassemble clears it", (
   assert.ok(holder.position.distanceTo(part.holder.userData.homePosition) < 1e-4);
   assert.equal(holder.userData.ghost.visible, false);
   assert.ok(part.holder.parent !== scene || part.holder.userData.homeParent === scene);
+});
+
+test("a shelf drop keeps the ghost socket and parked flags intact", () => {
+  const { camera, canvas, compiled, manipulator } = buildRig({
+    onDrop: () => "shelf",
+  });
+  const part = compiled.parts[0];
+  const holder = part.holder;
+  const screen = screenFor(camera, canvas, holder.getWorldPosition(new THREE.Vector3()));
+  manipulator.update({ right: rightHand(screen) }, 1 / 60, 1000);
+  manipulator.update({ right: rightHand(screen, { pinching: true }) }, 1 / 60, 1016);
+  assert.ok(manipulator.grab);
+  holder.userData.shelfParked = true;
+  manipulator.update({ right: rightHand(screen) }, 1 / 60, 1032);
+  assert.equal(manipulator.grab, null);
+  assert.equal(holder.userData.ghost.visible, true, "ghost socket stays visible on the shelf");
+  assert.equal(holder.userData.manipulated, true);
+  assert.equal(holder.userData.animationPaused, true);
+  assert.equal(holder.userData.shelfParked, true);
+});
+
+test("reassembleAll notifies the shelf before it rebuilds the model", () => {
+  let ejected = 0;
+  const { manipulator } = buildRig({ onReassembleAll: () => { ejected += 1; } });
+  manipulator.reassembleAll();
+  assert.equal(ejected, 1);
+  manipulator.reassembleAll({ silent: true });
+  assert.equal(ejected, 1, "silent internal calls stay quiet");
 });

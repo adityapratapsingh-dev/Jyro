@@ -88,6 +88,7 @@ export class StarkHUD {
     this.diagnostic = "HOLOGRAM";
     this.integrity = 100;
     this.handLock = 0;
+    this.rightInset = 0;
     this.jarvis = { transcript: "JARVIS standby", level: 0, listening: false };
     this.menu = {
       open: false,
@@ -101,6 +102,11 @@ export class StarkHUD {
       cooldownUntil: 0,
     };
     this.visible = true;
+  }
+
+  setRightInset(value) {
+    this.rightInset = Math.max(0, Number(value) || 0);
+    return this;
   }
 
   setTelemetry({ confidence, mode, fps }) {
@@ -249,20 +255,21 @@ export class StarkHUD {
   _drawTelemetry(ctx, width) {
     const line = this.telemetry.line;
     if (!line) return;
+    const right = Math.max(26, width - 26 - this.rightInset);
     ctx.font = "600 10px 'JetBrains Mono', monospace";
     ctx.textAlign = "right";
     ctx.fillStyle = HUD_DIM;
-    ctx.fillText(line, width - 26, 66);
+    ctx.fillText(line, right, 66);
     if (this._poseText.xyz) {
       ctx.fillStyle = HUD_TEXT;
-      ctx.fillText(this._poseText.xyz, width - 26, 82);
-      if (this._poseText.deg) ctx.fillText(this._poseText.deg, width - 26, 96);
+      ctx.fillText(this._poseText.xyz, right, 82);
+      if (this._poseText.deg) ctx.fillText(this._poseText.deg, right, 96);
     }
     ctx.strokeStyle = "rgba(127, 252, 255, 0.18)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(width - 268, 72);
-    ctx.lineTo(width - 26, 72);
+    ctx.moveTo(Math.max(0, right - 242), 72);
+    ctx.lineTo(right, 72);
     ctx.stroke();
   }
 

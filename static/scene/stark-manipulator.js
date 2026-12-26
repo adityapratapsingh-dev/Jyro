@@ -547,9 +547,10 @@ export class StarkManipulator {
 
     const drop = point ? this.callbacks.onDrop?.(part.id, point, velocity) : null;
     if (drop) {
-      data.manipulated = false;
-      data.animationPaused = false;
-      setGhostVisibility(this.compiled, part.id, false, 0);
+      const shelfDrop = drop === "shelf";
+      data.manipulated = shelfDrop;
+      data.animationPaused = shelfDrop;
+      if (!shelfDrop) setGhostVisibility(this.compiled, part.id, false, 0);
       this.extracted.delete(part.id);
       this.selectedId = null;
       this.grab = null;
@@ -602,6 +603,7 @@ export class StarkManipulator {
   }
 
   reassembleAll({ silent = false } = {}) {
+    if (!silent) this.callbacks.onReassembleAll?.();
     let count = 0;
     this.grab = null;
     this.lastRight = null;
