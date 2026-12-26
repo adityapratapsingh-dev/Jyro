@@ -25,8 +25,8 @@ import {
   JarvisController, JarvisUndoStack, validateJarvisResult, localJarvisReply,
 } from "./jarvis/controller.js";
 import { StarkManipulator } from "./scene/stark-manipulator.js";
-import { HoloShelfView } from "./scene/holo-shelf-view.js";
-import { ShelfOverlay } from "./ui/shelf-overlay.js";
+import { HoloShelf } from "./scene/holoShelf.js";
+import { HoloShelfOverlay } from "./ui/holoShelfOverlay.js";
 import { HoloBinView } from "./scene/holo-bin-view.js";
 import { BIN_ZONE, BinState, isBinToss } from "./scene/holo-bin.js";
 import { StarkHUD, formatXyz } from "./ui/stark-hud.js";
@@ -254,17 +254,23 @@ const modelGroup = new THREE.Group();
 scene.add(sketchGroup, modelGroup);
 
 const viewDepth = () => camera.position.distanceTo(controls.target);
-const shelf = new HoloShelfView({ scene, camera, canvas: glCanvas, getDepth: viewDepth });
-const shelfUi = new ShelfOverlay(6);
+const shelfUi = new HoloShelfOverlay({
+  capacity: 6,
+  onActivate: (index) => onShelfBayClick(index),
+});
+const shelf = new HoloShelf({
+  scene,
+  camera,
+  overlay: shelfUi,
+  getDepth: viewDepth,
+  capacity: 6,
+});
 const binState = new BinState({ capacity: 16 });
 const holoBin = new HoloBinView({ scene, camera, canvas: glCanvas, getDepth: viewDepth });
 S.shelf = shelf;
 S.shelfUi = shelfUi;
 S.bin = holoBin;
 S.binState = binState;
-shelfUi.bays.forEach((bay, index) => {
-  bay.addEventListener("click", () => onShelfBayClick(index));
-});
 
 // slow drifting motes: they give the empty space depth and parallax while the
 // view orbits, at the cost of one draw call
@@ -356,6 +362,7 @@ S.stark.manipulator = new StarkManipulator({
     onGrab: starkGrab,
     onRelease: starkRelease,
     onReassemble: starkReassemble,
+    onReassembleAll: () => S.shelf?.ejectAll?.(),
     onScrub: starkScrub,
     onToss: starkToss,
     onBimanual: starkBimanual,
@@ -1715,16 +1722,7 @@ function processStark(now, dt) {
   }
 
   sampleStarkHands(now);
-  const shelfWidth = glCanvas.clientWidth || 1;
-  if (!manipulator.grab && shelf.state.occupiedCount > 0
-      && starkRight.present && starkRight.screenX > shelfWidth * 0.9) {
-    shelfUi.reveal(true);
-  }
-  if (starkRight.present && starkRight.pinching && !manipulator.grab
-      && shelfUi.revealed) {
-    const bay = shelfUi.hitTest(starkRight.screenX, starkRight.screenY);
-    if (bay >= 0 && shelf.state.has(bay)) retrieveFromShelf(bay);
-  }
+  updateHoloShelfInteraction(now, dt);
   if (S.sliceMode && starkLeft.present && starkLeft.gesture === "OPEN_PALM") {
     S.slice = clamp(starkLeft.wristX / Math.max(glCanvas.clientWidth, 1), 0, 1);
     const sliceBox = $("opt-slice");
@@ -1827,6 +1825,12 @@ function starkGrab(info) {
 function starkRelease(info) {
   S.stark.synth.release();
   if (info?.id) S.stark.selected = info.id;
+}
+
+function reassembleAllParts() {
+  const parked = S.shelf?.ejectAll?.() || 0;
+  const moved = S.stark.manipulator?.reassembleAll() || 0;
+  return parked + moved;
 }
 
 function starkReassemble(id) {
@@ -2014,8 +2018,7 @@ function applyJarvisAction(action) {
     case "reassemble":
       S.explodeTarget = 0;
       syncExplode();
-      S.stark.manipulator?.reassembleAll();
-      S.stark.synth.reassemble();
+      if (reassembleAllParts()) S.stark.synth.reassemble();
       break;
     case "toggle_stress_test":
       setDiagnosticMode(action.enabled === false
@@ -2236,10 +2239,7 @@ function trashPart(id, velocity = null, at = null, { effect = "trash" } = {}) {
   const before = liveBlueprint() || S.holoBlueprint;
   S.stark.history.record(before, { affected: [id], label: `trash ${id}` });
   jarvisSnapshot(`Discarded ${id}`);
-  if (shelf.isParked(id)) {
-    shelf.remove(id);
-    shelfUi.update(shelf.state);
-  }
+  shelf.remove(id);
   const position = new THREE.Vector3();
   part.holder.getWorldPosition(position);
   spawnShatter(at || position, S.holoVfx?.palette?.accent || "#7ffcff");
@@ -2284,9 +2284,9 @@ function starkDrop(id, point, velocity) {
     disposeToBin(id, velocity);
     return "bin";
   }
-  if (shelfUi.revealed) {
-    const bay = shelfUi.hitTest(point.x, point.y);
-    if (bay >= 0) {
+  if (shelf.visible) {
+    const bay = shelf.hitTest(point.x, point.y);
+    if (bay >= 0 && !shelf.has(bay)) {
       parkOnShelf(id, bay);
       return "shelf";
     }
@@ -2308,45 +2308,49 @@ function disposeToBin(id, velocity = null) {
 function parkOnShelf(partId, bay = -1) {
   const part = findPart(S.compiled, partId);
   if (!part) return false;
-  const entry = shelf.park(part, bay);
+  const target = Number.isInteger(bay) && bay >= 0 ? bay : shelf.firstOpen();
+  const entry = shelf.parkPart(target, part);
   if (!entry) {
-    toast("Every shelf bay is occupied", "warn", 2200);
+    toast(shelf.full ? "Every shelf bay is occupied" : "That bay is already occupied", "warn", 2200);
     return false;
   }
-  shelfUi.update(shelf.state);
   S.stark.synth.snap();
   S.stark.selected = null;
-  toast(`Stored ${entry.name} in bay ${String(entry.bay + 1).padStart(2, "0")}`, "", 2400);
+  toast(
+    `Stored ${entry.partName} in bay ${String(entry.index + 1).padStart(2, "0")}`,
+    "",
+    2400,
+  );
   return true;
 }
 
 function retrieveFromShelf(bay) {
-  const entry = shelf.retrieve(bay);
+  const entry = shelf.retrievePart(bay, starkRight.present ? starkRight : null);
   if (!entry) return false;
-  shelfUi.update(shelf.state);
   if (!starkRight.present) {
     S.stark.synth.materialize();
-    toast(`Retrieved ${entry.name}`, "", 1800);
+    toast(`Retrieved ${entry.partName}`, "", 1800);
     return true;
   }
-  const grabbed = S.stark.manipulator?.beginExternalGrab(
-    entry.part.id, starkRight, performance.now()
-  );
+  const partId = entry.part?.id;
+  const grabbed = partId
+    ? S.stark.manipulator?.beginExternalGrab(partId, starkRight, performance.now())
+    : false;
   if (grabbed) {
-    S.stark.selected = entry.part.id;
+    S.stark.selected = partId;
     S.stark.synth.lock();
-    toast(`Retrieved ${entry.name}`, "", 1800);
+    toast(`Retrieved ${entry.partName}`, "", 1800);
   }
   return grabbed;
 }
 
 function toggleShelf() {
-  const open = shelfUi.toggle();
-  toast(open ? "Storage shelf open — pick a bay" : "Storage shelf stowed", "", 1800);
+  const open = shelf.toggle();
+  toast(open ? "Staging shelf open — drop or retrieve a part" : "Staging shelf stowed", "", 1800);
 }
 
 function onShelfBayClick(index) {
-  if (shelf.state.has(index)) {
+  if (shelf.has(index)) {
     retrieveFromShelf(index);
     return;
   }
@@ -2380,27 +2384,38 @@ function starkOrbit(delta) {
   S.inertia.push(delta.dx * 2.6, 1 / 30);
 }
 
+function updateHoloShelfInteraction(now, dt) {
+  const manipulator = S.stark.manipulator;
+  const holding = !!manipulator?.grab;
+  const right = starkRight.present ? starkRight : null;
+  const width = glCanvas.clientWidth || 1;
+  const height = glCanvas.clientHeight || 1;
+  shelf.update(now, dt, {
+    holding,
+    right,
+    viewportWidth: width,
+    viewportHeight: height,
+  });
+  if (!right || holding || !shelf.visible || !right.pinching) return;
+  const bay = shelf.hover.bay;
+  if (bay >= 0 && shelf.has(bay)) retrieveFromShelf(bay);
+}
+
 function updateShelfAndBin(now, dt) {
   const manipulator = S.stark.manipulator;
   const holding = !!manipulator?.grab;
   const right = starkRight.present ? starkRight : null;
   const width = glCanvas.clientWidth || 1;
   const height = glCanvas.clientHeight || 1;
-  const nearRight = !!right && right.screenX > width * 0.76;
-  const retrieveHover = !!right && !holding && right.screenX > width * 0.9
-    && right.gesture === "POINT" && shelf.state.occupiedCount > 0;
-  const wantShelf = shelfUi.pinned || (!!right && ((holding && nearRight) || retrieveHover));
-  if (wantShelf !== shelfUi.revealed) {
-    shelfUi.reveal(wantShelf);
-    S.stark.synth.shelfSlide(wantShelf);
+  if (!starkActive()) {
+    shelf.update(now, dt, {
+      holding: false,
+      right: null,
+      viewportWidth: width,
+      viewportHeight: height,
+    });
   }
-  if (shelf.entries.size) {
-    if (now - (S.shelf.lastCentersAt || 0) > 80) {
-      S.shelf.lastCentersAt = now;
-      S.shelf.centers = shelfUi.centers();
-    }
-    shelf.update(S.shelf.centers, dt);
-  }
+  S.stark.hud.setRightInset(shelf.visible ? 190 : 0);
   let proximity = 0;
   if (right) {
     const bx = width * (BIN_ZONE.x + BIN_ZONE.radius * 0.5);
@@ -2425,7 +2440,7 @@ function starkBimanual(value) {
 
 function updateStarkTelemetry() {
   const mode = S.stark.manipulator?.grab ? "6DOF"
-    : shelfUi.revealed ? "SHELF"
+    : shelf.visible ? "SHELF"
     : S.diagnostic === DIAGNOSTIC_MODES.STRESS_TEST ? "STRESS"
     : S.diagnostic === DIAGNOSTIC_MODES.WIREFRAME_CAD ? "CAD" : "HOLO";
   const modeEl = $("stark-mode");
@@ -2530,8 +2545,7 @@ function wireJarvisUI() {
   $("rail-reassemble")?.addEventListener("click", () => {
     S.explodeTarget = 0;
     syncExplode();
-    S.stark.manipulator?.reassembleAll();
-    S.stark.synth.reassemble();
+    if (reassembleAllParts()) S.stark.synth.reassemble();
     setJarvisTranscript("Magnetic reassembly complete.", false);
   });
   $("rail-shelf")?.addEventListener("click", toggleShelf);
@@ -2951,6 +2965,8 @@ function setHolo(on) {
     setSlice(false);
     setReveal(1);
     if (S.compiled) {
+      shelf.clear();
+      shelf.close();
       S.stark.manipulator?.reattachAll();
       disposeGroup(modelGroup);
       S.compiled = null;
@@ -2984,6 +3000,8 @@ function setHolo(on) {
 function buildModel(spec, { fly = true } = {}) {
   S.spec = spec;
   S.legacySpec = spec;
+  shelf.clear();
+  shelf.close();
   S.compiled = null;
   S.pops = [];
   S.stark.manipulator?.reattachAll();
@@ -3132,9 +3150,7 @@ function syncSlice() {
 
 function clearModelView() {
   shelf.clear();
-  shelfUi.pinned = false;
-  shelfUi.reveal(false);
-  shelfUi.update(shelf.state);
+  shelf.close();
   binState.clear();
   S.stark.manipulator?.reattachAll();
   disposeGroup(modelGroup);
@@ -3170,8 +3186,7 @@ function loadHologram(blueprint, vfx, {
   }
 
   shelf.clear();
-  shelfUi.update(shelf.state);
-  shelfUi.reveal(false);
+  shelf.close();
   binState.clear();
   enableHolo();
   S.isolateRestore?.();
@@ -3692,8 +3707,7 @@ function backToDrawing() {
   S.stark.manipulator?.clear();
   S.stark.history.clear();
   shelf.clear();
-  shelfUi.update(shelf.state);
-  shelfUi.reveal(false);
+  shelf.close();
   binState.clear();
   updateUndoUi();
   S.stark.hovered = null;
@@ -4565,7 +4579,7 @@ document.addEventListener("keydown", (e) => {
   }
   else if (k === "r") {
     if (S.generated && S.holo) {
-      const count = S.stark.manipulator?.reassembleAll() || 0;
+      const count = reassembleAllParts();
       if (count) {
         S.stark.synth.reassemble();
         starkReassemble("all");

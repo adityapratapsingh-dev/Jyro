@@ -7,9 +7,10 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "typecheck": "tsc -p jsconfig.json",
-    "build": "npm run typecheck && npm run build:tracking && node tools/verify-build.mjs",
+    "build": "npm run typecheck && npm run build:tracking && npm run build:shelf && node tools/verify-build.mjs",
     "verify": "npm run build && npm test",
-    "build:tracking": "tsc -p tsconfig.tracking.json"
+    "build:tracking": "tsc -p tsconfig.tracking.json",
+    "build:shelf": "tsc -p tsconfig.shelf.json"
   },
   "devDependencies": {
     "@types/three": "^0.160.0",

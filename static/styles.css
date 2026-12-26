@@ -992,3 +992,202 @@ body.ar-passthrough #stark-telemetry { border-left-color: rgba(168, 255, 143, 0.
   #holo-shelf { width: 164px; padding-top: 78px; }
   .holo-bay { min-height: 50px; }
 }
+
+/* --------------------------------------------------- staging shelf v2 */
+#holo-shelf.holo-v2 {
+  z-index: 19;
+  width: 184px;
+  height: 100vh;
+  padding: 76px 10px 18px;
+  gap: 0;
+  background: linear-gradient(270deg, rgba(4, 10, 15, 0.56), rgba(5, 12, 18, 0.28) 64%, rgba(4, 10, 15, 0.02));
+  border-left: 1px solid rgba(125, 249, 255, 0.14);
+  box-shadow: -22px 0 60px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(1.5px) saturate(1.05);
+  transition: opacity 0.16s ease;
+  will-change: transform;
+}
+body.shelf-open #quickbar {
+  opacity: 0;
+  pointer-events: none;
+}
+body.shelf-open #status {
+  right: 202px;
+}
+#status { transition: right 0.2s ease; }
+#holo-shelf.holo-v2 .shelf-edge {
+  top: 16vh;
+  bottom: auto;
+  width: 1.5px;
+  height: 68vh;
+  background: linear-gradient(180deg, transparent, rgba(125, 249, 255, 0.76) 24%, rgba(183, 247, 255, 0.92) 50%, rgba(125, 249, 255, 0.76) 76%, transparent);
+  box-shadow: 0 0 14px rgba(125, 249, 255, 0.42), 0 0 36px rgba(125, 249, 255, 0.14);
+  opacity: 0.82;
+}
+#holo-shelf.holo-v2.open .shelf-edge { opacity: 1; }
+#holo-shelf.holo-v2 .shelf-pill {
+  position: absolute;
+  left: -40px;
+  top: 50%;
+  width: 38px;
+  height: 22px;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  border: 1px solid rgba(125, 249, 255, 0.28);
+  background: rgba(4, 11, 16, 0.82);
+  color: rgba(188, 244, 255, 0.62);
+  font: 7px/1 var(--mono);
+  letter-spacing: 0.08em;
+  opacity: 0;
+  transition: opacity 0.18s ease, border-color 0.18s ease;
+  pointer-events: none;
+}
+#holo-shelf.holo-v2.has-parts .shelf-pill { opacity: 1; }
+#holo-shelf.holo-v2.open .shelf-pill { opacity: 0; }
+#holo-shelf.holo-v2 .shelf-pill b {
+  color: var(--cyan);
+  font-weight: 600;
+  text-shadow: 0 0 8px rgba(125, 249, 255, 0.45);
+}
+#holo-shelf.holo-v2 .shelf-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 0 3px 9px;
+  border-bottom: 1px solid rgba(125, 249, 255, 0.12);
+  color: rgba(178, 238, 247, 0.48);
+  font: 6.5px/1 var(--mono);
+  letter-spacing: 0.16em;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+#holo-shelf.holo-v2.open .shelf-head { opacity: 1; }
+#holo-shelf.holo-v2 .shelf-head b {
+  color: rgba(255, 206, 120, 0.62);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+#holo-shelf.holo-v2 .shelf-bays {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+#holo-shelf.holo-v2 .holo-bay {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: 92px;
+  padding: 8px 9px 9px;
+  border: 1px solid rgba(125, 249, 255, 0.13);
+  background: linear-gradient(100deg, rgba(125, 249, 255, 0.035), rgba(3, 9, 13, 0.12));
+  color: rgba(211, 244, 250, 0.52);
+  text-align: left;
+  font-family: var(--mono);
+  overflow: hidden;
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+#holo-shelf.holo-v2 .holo-bay::before,
+#holo-shelf.holo-v2 .holo-bay::after {
+  content: "";
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-color: rgba(125, 249, 255, 0.5);
+  border-style: solid;
+  pointer-events: none;
+}
+#holo-shelf.holo-v2 .holo-bay::before {
+  left: 4px;
+  top: 4px;
+  border-width: 1px 0 0 1px;
+}
+#holo-shelf.holo-v2 .holo-bay::after {
+  right: 4px;
+  bottom: 4px;
+  border-width: 0 1px 1px 0;
+}
+#holo-shelf.holo-v2 .bay-frame {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(180deg, rgba(125, 249, 255, 0.032) 0 1px, transparent 1px 4px);
+  opacity: 0.55;
+}
+#holo-shelf.holo-v2 .bay-index {
+  position: absolute;
+  left: 12px;
+  top: 9px;
+  color: rgba(125, 249, 255, 0.5);
+  font-size: 7px;
+  letter-spacing: 0.12em;
+}
+#holo-shelf.holo-v2 .bay-name {
+  position: absolute;
+  left: 12px;
+  right: 10px;
+  bottom: 9px;
+  display: block;
+  color: rgba(226, 250, 255, 0.58);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#holo-shelf.holo-v2 .holo-bay.empty .bay-name { color: rgba(153, 190, 202, 0.28); }
+#holo-shelf.holo-v2 .bay-hint {
+  position: absolute;
+  right: 12px;
+  top: 9px;
+  color: var(--cyan);
+  font-size: 6.5px;
+  letter-spacing: 0.12em;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+#holo-shelf.holo-v2 .holo-bay.occupied {
+  border-color: rgba(125, 249, 255, 0.34);
+  background: linear-gradient(100deg, rgba(125, 249, 255, 0.085), rgba(3, 9, 13, 0.14));
+}
+#holo-shelf.holo-v2 .holo-bay.occupied .bay-name {
+  color: rgba(196, 248, 255, 0.9);
+  text-shadow: 0 0 9px rgba(125, 249, 255, 0.26);
+}
+#holo-shelf.holo-v2 .holo-bay.hover-drop {
+  border-color: rgba(125, 249, 255, 0.92);
+  background: linear-gradient(100deg, rgba(125, 249, 255, 0.2), rgba(3, 9, 13, 0.1));
+  box-shadow: inset 0 0 22px rgba(125, 249, 255, 0.08), 0 0 18px rgba(125, 249, 255, 0.18);
+}
+#holo-shelf.holo-v2 .holo-bay.hover-grab {
+  border-color: rgba(188, 244, 255, 0.95);
+  box-shadow: inset 0 0 22px rgba(188, 244, 255, 0.08), 0 0 18px rgba(188, 244, 255, 0.2);
+}
+#holo-shelf.holo-v2 .holo-bay.hover-occupied {
+  border-color: rgba(255, 195, 104, 0.82);
+  box-shadow: inset 0 0 20px rgba(255, 195, 104, 0.06);
+}
+#holo-shelf.holo-v2 .holo-bay.hover-drop .bay-hint,
+#holo-shelf.holo-v2 .holo-bay.hover-grab .bay-hint,
+#holo-shelf.holo-v2 .holo-bay.hover-occupied .bay-hint {
+  opacity: 1;
+}
+#holo-shelf.holo-v2 .holo-bay.hover-occupied .bay-hint { color: rgba(255, 195, 104, 0.86); }
+@media (max-width: 900px) {
+  #holo-shelf.holo-v2 { width: 160px; padding: 70px 8px 14px; }
+  body.shelf-open #status { right: 178px; }
+  #holo-shelf.holo-v2 .shelf-bays { gap: 6px; }
+  #holo-shelf.holo-v2 .holo-bay { max-height: 74px; padding: 7px 8px; }
+  #holo-shelf.holo-v2 .bay-name { font-size: 8px; }
+}
+@media (max-height: 680px) {
+  #holo-shelf.holo-v2 { padding-top: 54px; padding-bottom: 10px; }
+  #holo-shelf.holo-v2 .shelf-bays { gap: 5px; }
+  #holo-shelf.holo-v2 .holo-bay { max-height: 62px; }
+}
