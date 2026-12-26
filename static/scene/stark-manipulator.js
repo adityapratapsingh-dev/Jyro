@@ -17,12 +17,16 @@ const BOUND = 18;
 const DOUBLE_PINCH_MS = 460;
 const SCRUB_SPAN = 240;
 const GRAB_GRACE_MS = 150;
-const SNAP_RADIUS = 0.62;
+const SNAP_RADIUS = 0.35;
+const SNAP_FRACTION = 0.12;
+const DETACHED_SLOP = 1e-5;
 
 export class StarkManipulator {
-  constructor({ camera, canvas, callbacks = {} }) {
+  constructor({ camera, canvas, scene = null, modelRoot = null, callbacks = {} }) {
     this.camera = camera;
     this.canvas = canvas;
+    this.scene = scene;
+    this.modelRoot = modelRoot;
     this.callbacks = callbacks;
     this.compiled = null;
     this.meshes = [];
@@ -30,6 +34,7 @@ export class StarkManipulator {
     this.raycaster.far = 80;
     this.ndc = new THREE.Vector2();
     this.hits = [];
+    this.pickRoots = [];
     this.plane = new THREE.Plane();
     this.normal = new THREE.Vector3();
     this.worldPos = new THREE.Vector3();
@@ -39,12 +44,21 @@ export class StarkManipulator {
     this.box = new THREE.Box3();
     this.size = new THREE.Vector3();
     this.ghostPos = new THREE.Vector3();
+    this.modelRadius = 1;
     this.fingerMatrix = new THREE.Matrix4();
     this.inverseFinger = new THREE.Matrix4();
     this.grabOffset = new THREE.Matrix4();
     this.desiredMatrix = new THREE.Matrix4();
     this.parentInverse = new THREE.Matrix4();
     this.localMatrix = new THREE.Matrix4();
+    this.worldQuat = new THREE.Quaternion();
+    this.targetQuat = new THREE.Quaternion();
+    this.quatOffset = new THREE.Quaternion();
+    this.targetPos = new THREE.Vector3();
+    this.grabOffsetPos = new THREE.Vector3();
+    this.homeWorldPos = new THREE.Vector3();
+    this.homeWorldQuat = new THREE.Quaternion();
+    this.homeWorldScale = new THREE.Vector3();
     this.lastRight = null;
     this.lastRightAt = 0;
     this.orbitPrev = null;
@@ -87,7 +101,33 @@ export class StarkManipulator {
     this._reticle = { x: 0, y: 0, radius: 46, snap: "GRID 0.1 · 15°" };
   }
 
+  _snapRadius() {
+    return THREE.MathUtils.clamp(this.modelRadius * SNAP_FRACTION, 0.12, SNAP_RADIUS);
+  }
+
+  reattachAll() {
+    for (const part of this.compiled?.parts || []) {
+      const holder = part?.holder;
+      const data = holder?.userData;
+      if (!holder || !data?.homeParent) continue;
+      if (holder.parent !== data.homeParent) data.homeParent.attach(holder);
+      if (data.homePosition) holder.position.copy(data.homePosition);
+      if (data.homeQuaternion) holder.quaternion.copy(data.homeQuaternion);
+      if (data.homeScale) holder.scale.copy(data.homeScale);
+      data.manipulated = false;
+      data.animationPaused = false;
+      if (data.ghost) data.ghost.visible = false;
+    }
+    this.grab = null;
+    this.returning.length = 0;
+    this.extracted.clear();
+    this.selectedId = null;
+    this.lastRight = null;
+    this.lastRightAt = 0;
+  }
+
   setCompiled(compiled) {
+    this.reattachAll();
     this._clearHover();
     if (this.grab?.part) {
       this.grab.part.holder.userData.manipulated = false;
@@ -99,6 +139,13 @@ export class StarkManipulator {
     }
     this.compiled = compiled || null;
     this.meshes = compiled ? compiled.parts.map((part) => part.mesh) : [];
+    if (compiled?.bounds) {
+      compiled.bounds.getSize(this.size);
+      this.modelRadius = Math.max(this.size.x, this.size.y, this.size.z) * 0.5 || 1;
+    } else {
+      this.modelRadius = 1;
+    }
+    if (!this.modelRoot && compiled?.group) this.modelRoot = compiled.group;
     this.hoverId = null;
     this.selectedId = null;
     this.grab = null;
@@ -210,15 +257,24 @@ export class StarkManipulator {
 
   _pick(right) {
     if (!right) return null;
+    this.pickRoots.length = 0;
+    if (this.modelRoot) this.pickRoots.push(this.modelRoot);
+    if (this.scene) {
+      for (const child of this.scene.children) {
+        if (child.userData?.isHologramPart) this.pickRoots.push(child);
+      }
+    }
+    const roots = this.pickRoots.length ? this.pickRoots : this.meshes;
     this._rayAt(right.screenX, right.screenY);
     this.hits.length = 0;
-    this.raycaster.intersectObjects(this.meshes, false, this.hits);
+    this.raycaster.intersectObjects(roots, true, this.hits);
     for (const hit of this.hits) {
-      const id = hit.object?.userData?.partId;
-      if (id) {
-        const part = findPart(this.compiled, id);
-        if (part && !part.holder.userData.shelfParked) return part;
-      }
+      const object = hit.object;
+      if (!object?.isMesh || object.userData?.isGhostSocket || object.userData?.isRing) continue;
+      const id = object.userData?.partId;
+      if (!id) continue;
+      const part = findPart(this.compiled, id);
+      if (part && !part.holder.userData.shelfParked) return part;
     }
     return null;
   }
@@ -227,38 +283,88 @@ export class StarkManipulator {
     return left?.gesture === "PINCH_GRAB" ? 1 : 0;
   }
 
+  _ensureHome(part) {
+    const data = part.holder.userData;
+    if (!data.homeParent) data.homeParent = part.holder.parent;
+    if (!data.homePosition) {
+      const home = data.homeTransform || {};
+      data.homePosition = new THREE.Vector3().fromArray(
+        home.position || [data.basePosition.x, data.basePosition.y, data.basePosition.z]
+      );
+    }
+    if (!data.homeQuaternion) {
+      const home = data.homeTransform || {};
+      const rot = home.rotation || [data.baseRotation.x, data.baseRotation.y, data.baseRotation.z];
+      data.homeQuaternion = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(rot[0], rot[1], rot[2], "YXZ")
+      );
+    }
+    if (!data.homeScale) {
+      const home = data.homeTransform || {};
+      data.homeScale = new THREE.Vector3().fromArray(
+        home.scale || [data.baseScale.x, data.baseScale.y, data.baseScale.z]
+      );
+    }
+    return data;
+  }
+
   _beginGrab(part, right, now) {
     if (!part || !right) return false;
-    const data = part.holder.userData;
+    const data = this._ensureHome(part);
+    const holder = part.holder;
+    const rigid = !!(right.hasHandQuat && right.handQuat?.isQuaternion);
     this.camera.getWorldDirection(this.normal);
-    part.holder.updateWorldMatrix(true, false);
-    part.holder.getWorldPosition(this.worldPos);
+    holder.updateWorldMatrix(true, false);
+    holder.getWorldPosition(this.worldPos);
     this.plane.setFromNormalAndCoplanarPoint(this.normal, this.worldPos);
     this._rayAt(right.screenX, right.screenY);
-    if (!this.raycaster.ray.intersectPlane(this.plane, this.pointer)) this.pointer.copy(this.worldPos);
-    const useMatrix = !!right.handMatrix?.isMatrix4;
-    if (useMatrix) {
-      this.fingerMatrix.copy(right.handMatrix);
-      this.inverseFinger.copy(this.fingerMatrix).invert();
-      this.grabOffset.multiplyMatrices(this.inverseFinger, part.holder.matrixWorld);
+    const hit = this.raycaster.ray.intersectPlane(this.plane, this.pointer);
+    if (!hit) this.pointer.copy(this.worldPos);
+
+    let offset = null;
+    let quatOffset = null;
+    let startWorldPosition = null;
+    if (rigid) {
+      // Parent the part at the scene root while preserving its exact world
+      // matrix, so there is no visual jump at pinch start. The ghost socket
+      // stays behind in the original parent.
+      const attachRoot = this.scene || holder.parent;
+      offset = this.grabOffsetPos.copy(this.worldPos).sub(this.pointer);
+      holder.getWorldQuaternion(this.worldQuat);
+      quatOffset = this.quatOffset.copy(right.handQuat).invert().multiply(this.worldQuat);
+      startWorldPosition = this.worldPos.clone();
+      if (attachRoot) attachRoot.attach(holder);
     }
     data.manipulated = true;
     data.animationPaused = true;
     setGhostVisibility(this.compiled, part.id, true, 0);
     this.grab = {
       part,
-      useMatrix,
-      offset: useMatrix ? this.grabOffset : null,
-      startPointer: this.pointer.clone(),
-      startPosition: part.holder.position.clone(),
-      startRotation: part.holder.rotation.clone(),
-      startScale: part.holder.scale.clone(),
+      mode: rigid ? "rigid" : "legacy",
+      offset,
+      quatOffset,
+      palmStart: right.palmScale || 1,
+      startWorldPosition,
+      useMatrix: !rigid && !!right.handMatrix?.isMatrix4,
+      matrixOffset: null,
+      startPointer: rigid ? null : this.pointer.clone(),
+      startPosition: rigid ? null : holder.position.clone(),
+      startRotation: rigid ? null : holder.rotation.clone(),
+      startScale: rigid ? null : holder.scale.clone(),
       startRoll: palmRoll(right.lm),
       startScreenX: right.screenX,
       startScreenY: right.screenY,
       moved: 0,
       snapProximity: 0,
     };
+    if (this.grab.useMatrix) {
+      this.fingerMatrix.copy(right.handMatrix);
+      this.inverseFinger.copy(this.fingerMatrix).invert();
+      this.grab.matrixOffset = this.grabOffset.multiplyMatrices(
+        this.inverseFinger, holder.matrixWorld
+      );
+      this.grab.offset = this.grab.matrixOffset;
+    }
     this.selectedId = part.id;
     this.extracted.add(part.id);
     this.toss.reset();
@@ -281,6 +387,25 @@ export class StarkManipulator {
     this.lastRightAt = now;
     this.toss.push({ x: right.screenX, y: right.screenY, z: 0 }, now);
     const holder = grab.part.holder;
+
+    if (grab.mode === "rigid") {
+      if (!right.handQuat?.isQuaternion) return;
+      this._rayAt(right.screenX, right.screenY);
+      if (!this.raycaster.ray.intersectPlane(this.plane, this.pointer)) return;
+      this.targetPos.copy(this.pointer).add(grab.offset);
+      if (this.camera.getWorldDirection(this.normal)) {
+        const depth = THREE.MathUtils.clamp(
+          (grab.palmStart - (right.palmScale || grab.palmStart)) * 5, -0.7, 0.7
+        );
+        this.targetPos.addScaledVector(this.normal, depth);
+      }
+      holder.position.lerp(this.targetPos, 0.45);
+      this.targetQuat.copy(right.handQuat).multiply(grab.quatOffset);
+      holder.quaternion.slerp(this.targetQuat, 0.35);
+      grab.moved = Math.max(grab.moved, holder.position.distanceTo(grab.startWorldPosition));
+      this._updateGhostProximity(grab);
+      return;
+    }
 
     if (grab.useMatrix && right.handMatrix?.isMatrix4) {
       this.desiredMatrix.multiplyMatrices(right.handMatrix, grab.offset);
@@ -337,18 +462,80 @@ export class StarkManipulator {
     if (!data.ghost) return;
     grab.part.holder.getWorldPosition(this.worldPos);
     data.ghost.getWorldPosition(this.ghostPos);
-    const radius = SNAP_RADIUS * (this.compiled?.blueprint?.scale || 1);
+    const radius = this._snapRadius();
     const dist = this.worldPos.distanceTo(this.ghostPos);
     const proximity = 1 - THREE.MathUtils.clamp(dist / Math.max(0.001, radius), 0, 1);
     grab.snapProximity = proximity;
     setGhostVisibility(this.compiled, grab.part.id, true, proximity);
   }
 
+  _homeWorldOf(part) {
+    const data = part.holder.userData;
+    const ghost = data.ghost;
+    if (ghost) {
+      ghost.getWorldPosition(this.homeWorldPos);
+      ghost.getWorldQuaternion(this.homeWorldQuat);
+      ghost.getWorldScale(this.homeWorldScale);
+      return;
+    }
+    const home = this._ensureHome(part);
+    this.homeWorldPos.copy(home.homePosition);
+    this.homeWorldQuat.copy(home.homeQuaternion);
+    this.homeWorldScale.copy(home.homeScale);
+    if (home.homeParent) home.homeParent.localToWorld(this.homeWorldPos);
+  }
+
+  _queueReturn(part) {
+    const holder = part.holder;
+    const data = this._ensureHome(part);
+    const detached = holder.parent !== data.homeParent;
+    if (!detached && !data.manipulated
+        && holder.position.distanceToSquared(data.homePosition) < DETACHED_SLOP) return false;
+    data.manipulated = true;
+    data.animationPaused = true;
+    setGhostVisibility(this.compiled, part.id, true, 0);
+    if (!this.returning.some((entry) => entry.part === part)) {
+      if (detached) {
+        holder.getWorldPosition(this.worldPos);
+        this._homeWorldOf(part);
+        const positionSpring = new Spring3D({ stiffness: 125, dampingRatio: 0.82, mass: 1 });
+        positionSpring.set([this.worldPos.x, this.worldPos.y, this.worldPos.z]);
+        const scaleSpring = new Spring3D({ stiffness: 150, dampingRatio: 0.88, mass: 1 });
+        scaleSpring.set([holder.scale.x, holder.scale.y, holder.scale.z]);
+        this.returning.push({
+          part,
+          mode: "detached",
+          positionSpring,
+          scaleSpring,
+          targetQuat: this.homeWorldQuat.clone(),
+        });
+      } else {
+        const positionSpring = new Spring3D({ stiffness: 125, dampingRatio: 0.82, mass: 1 });
+        positionSpring.set([holder.position.x, holder.position.y, holder.position.z]);
+        const rotationSpring = new Spring3D({ stiffness: 145, dampingRatio: 0.86, mass: 1 });
+        rotationSpring.set([holder.rotation.x, holder.rotation.y, holder.rotation.z]);
+        const scaleSpring = new Spring3D({ stiffness: 150, dampingRatio: 0.88, mass: 1 });
+        scaleSpring.set([holder.scale.x, holder.scale.y, holder.scale.z]);
+        this.returning.push({
+          part,
+          mode: "local",
+          positionSpring,
+          rotationSpring,
+          scaleSpring,
+        });
+      }
+    }
+    this.extracted.delete(part.id);
+    return true;
+  }
+
   _endGrab(now) {
     const grab = this.grab;
     if (!grab) return;
-    const data = grab.part.holder.userData;
-    const info = this._fillInfo(grab.part);
+    const part = grab.part;
+    const holder = part.holder;
+    const data = holder.userData;
+    const info = this._fillInfo(part);
     const velocity = this.toss.velocity(now);
     const center = { x: this.canvas.clientWidth / 2, y: this.canvas.clientHeight / 2 };
     const tossed = grab.moved > 0.06 && this.toss.isToss({ now, center });
@@ -356,11 +543,14 @@ export class StarkManipulator {
       ? { x: this.lastRight.screenX, y: this.lastRight.screenY }
       : null;
     this.lastReleaseAt = now;
-    this.lastReleaseId = grab.part.id;
+    this.lastReleaseId = part.id;
 
-    const drop = point ? this.callbacks.onDrop?.(grab.part.id, point, velocity) : null;
+    const drop = point ? this.callbacks.onDrop?.(part.id, point, velocity) : null;
     if (drop) {
-      this.extracted.delete(grab.part.id);
+      data.manipulated = false;
+      data.animationPaused = false;
+      setGhostVisibility(this.compiled, part.id, false, 0);
+      this.extracted.delete(part.id);
       this.selectedId = null;
       this.grab = null;
       this.toss.reset();
@@ -369,36 +559,34 @@ export class StarkManipulator {
       return;
     }
 
-    if (grab.snapProximity > 0.82) {
+    holder.getWorldPosition(this.worldPos);
+    let snapDistance = Infinity;
+    if (data.ghost) {
+      data.ghost.getWorldPosition(this.ghostPos);
+      snapDistance = this.worldPos.distanceTo(this.ghostPos);
+    }
+    const snapRadius = this._snapRadius();
+    const shouldSnap = snapDistance <= snapRadius;
+    const barelyMoved = grab.moved < 0.03;
+
+    if (tossed && this.callbacks.onToss && !shouldSnap) {
+      data.manipulated = false;
+      data.animationPaused = false;
+      setGhostVisibility(this.compiled, part.id, false, 0);
+      this.extracted.delete(part.id);
       this.grab = null;
       this.toss.reset();
       this.lastRight = null;
-      this.reassemblePart(grab.part.id, { silent: true });
-      this.callbacks.onSnap?.(grab.part.id);
-      this.callbacks.onRelease?.(info);
+      this.callbacks.onToss(part.id, velocity, point);
       return;
     }
 
-    if (tossed && this.callbacks.onToss) {
-      data.manipulated = false;
-      data.animationPaused = false;
-      this.extracted.delete(grab.part.id);
-      this.grab = null;
-      this.toss.reset();
-      this.lastRight = null;
-      this.callbacks.onToss(grab.part.id, velocity, point);
-      return;
+    if (shouldSnap || barelyMoved) {
+      this._queueReturn(part);
+      if (shouldSnap) this.callbacks.onSnap?.(part.id);
     }
-
-    if (grab.moved < 0.03) {
-      data.manipulated = false;
-      data.animationPaused = false;
-      this.extracted.delete(grab.part.id);
-      grab.part.holder.position.copy(data.basePosition);
-      grab.part.holder.rotation.copy(data.baseRotation);
-      grab.part.holder.scale.copy(data.baseScale);
-      setGhostVisibility(this.compiled, grab.part.id, false, 0);
-    }
+    // A part released away from its socket stays floating exactly where the
+    // hand left it; its ghost socket remains visible for the next grab.
     this.grab = null;
     this.toss.reset();
     this.lastRight = null;
@@ -408,31 +596,20 @@ export class StarkManipulator {
   reassemblePart(nodeId, { silent = false } = {}) {
     const part = findPart(this.compiled, nodeId);
     if (!part) return false;
-    const data = part.holder.userData;
-    if (!data.manipulated && part.holder.position.distanceToSquared(data.basePosition) < 1e-6) return false;
-    data.manipulated = true;
-    data.animationPaused = true;
-    setGhostVisibility(this.compiled, part.id, true, 0);
-    if (!this.returning.some((entry) => entry.part === part)) {
-      this.returning.push({
-        part,
-        positionSpring: new Spring3D({ stiffness: 125, dampingRatio: 0.82, mass: 1 })
-          .set([part.holder.position.x, part.holder.position.y, part.holder.position.z]),
-        rotationSpring: new Spring3D({ stiffness: 145, dampingRatio: 0.86, mass: 1 })
-          .set([part.holder.rotation.x, part.holder.rotation.y, part.holder.rotation.z]),
-        scaleSpring: new Spring3D({ stiffness: 150, dampingRatio: 0.88, mass: 1 })
-          .set([part.holder.scale.x, part.holder.scale.y, part.holder.scale.z]),
-      });
-    }
-    this.extracted.delete(nodeId);
+    if (!this._queueReturn(part)) return false;
     if (!silent) this.callbacks.onReassemble?.(nodeId);
     return true;
   }
 
   reassembleAll({ silent = false } = {}) {
     let count = 0;
+    this.grab = null;
+    this.lastRight = null;
     const ids = new Set(this.extracted);
     if (this.selectedId) ids.add(this.selectedId);
+    for (const part of this.compiled?.parts || []) {
+      if (part?.holder?.parent !== part?.holder?.userData?.homeParent) ids.add(part.id);
+    }
     for (const nodeId of ids) {
       if (this.reassemblePart(nodeId, { silent: true })) count += 1;
     }
@@ -446,22 +623,51 @@ export class StarkManipulator {
       const entry = this.returning[i];
       const holder = entry.part.holder;
       const data = holder.userData;
+      if (entry.mode === "detached") {
+        this._homeWorldOf(entry.part);
+        const p = entry.positionSpring.step(
+          [this.homeWorldPos.x, this.homeWorldPos.y, this.homeWorldPos.z], dt
+        );
+        holder.position.set(p[0], p[1], p[2]);
+        holder.getWorldQuaternion(this.worldQuat);
+        this.worldQuat.slerp(entry.targetQuat, THREE.MathUtils.clamp(dt * 14, 0, 1));
+        holder.quaternion.copy(this.worldQuat);
+        const s = entry.scaleSpring.step(
+          [this.homeWorldScale.x, this.homeWorldScale.y, this.homeWorldScale.z], dt
+        );
+        holder.scale.set(s[0], s[1], s[2]);
+        const aligned = this.worldQuat.angleTo(entry.targetQuat) < 0.012;
+        if (entry.positionSpring.settled && entry.scaleSpring.settled && aligned) {
+          if (data.homeParent) data.homeParent.attach(holder);
+          holder.position.copy(data.homePosition);
+          holder.quaternion.copy(data.homeQuaternion);
+          holder.scale.copy(data.homeScale);
+          data.manipulated = false;
+          data.animationPaused = false;
+          setGhostVisibility(this.compiled, entry.part.id, false, 0);
+          this.extracted.delete(entry.part.id);
+          this.callbacks.onSocketLock?.(entry.part.id);
+          this.returning.splice(i, 1);
+        }
+        continue;
+      }
+
       const p = entry.positionSpring.step(
-        [data.basePosition.x, data.basePosition.y, data.basePosition.z], dt
+        [data.homePosition.x, data.homePosition.y, data.homePosition.z], dt
       );
       const r = entry.rotationSpring.step(
-        [data.baseRotation.x, data.baseRotation.y, data.baseRotation.z], dt
+        [data.homeTransform.rotation[0], data.homeTransform.rotation[1], data.homeTransform.rotation[2]], dt
       );
       const s = entry.scaleSpring.step(
-        [data.baseScale.x, data.baseScale.y, data.baseScale.z], dt
+        [data.homeScale.x, data.homeScale.y, data.homeScale.z], dt
       );
       holder.position.set(p[0], p[1], p[2]);
       holder.rotation.set(r[0], r[1], r[2], "YXZ");
       holder.scale.set(s[0], s[1], s[2]);
       if (entry.positionSpring.settled && entry.rotationSpring.settled && entry.scaleSpring.settled) {
-        holder.position.copy(data.basePosition);
-        holder.rotation.copy(data.baseRotation);
-        holder.scale.copy(data.baseScale);
+        holder.position.copy(data.homePosition);
+        holder.quaternion.copy(data.homeQuaternion);
+        holder.scale.copy(data.homeScale);
         data.manipulated = false;
         data.animationPaused = false;
         setGhostVisibility(this.compiled, entry.part.id, false, 0);
@@ -543,7 +749,7 @@ export class StarkManipulator {
     this.clutchMix = damp(this.clutchMix, this._clutchTarget(left), 10, dt);
     this.state.clutch = this.clutchMix > 0.5;
 
-    const pinching = right?.gesture === "PINCH_GRAB";
+    const pinching = !!(right?.pinching || right?.gesture === "PINCH_GRAB");
     if (pinching && !this.wasPinching && right && !this.grab) {
       const recent = now - this.lastReleaseAt < DOUBLE_PINCH_MS ? this.lastReleaseId : null;
       const target = this.hoverId
@@ -568,7 +774,7 @@ export class StarkManipulator {
     if (bothFist && !this.wasBothFist) this.reassembleAll();
     this.wasBothFist = bothFist;
 
-    const bothPinch = right?.gesture === "PINCH_GRAB" && left?.gesture === "PINCH_GRAB";
+    const bothPinch = pinching && !!(left?.pinching || left?.gesture === "PINCH_GRAB");
     if (bothPinch && !this.grab && !this.hoverId) {
       const span = this.bimanual.update(
         { x: right.wristX, y: right.wristY },
@@ -595,7 +801,7 @@ export class StarkManipulator {
       this.orbitPrev = null;
     }
 
-    if (!this.grab && right && (right.gesture === "POINT" || right.gesture === "PINCH_GRAB")) {
+    if (!this.grab && right && (right.gesture === "POINT" || pinching)) {
       const part = this._pick(right);
       this._setHover(part);
     } else if (!this.grab) {
@@ -625,8 +831,7 @@ export class StarkManipulator {
       this.state.dims[2] = this.info.dims[2];
     }
     const beam = this.beam;
-    beam.active = !!(right && this.hoverId
-      && (right.gesture === "POINT" || right.gesture === "PINCH_GRAB"));
+    beam.active = !!(right && this.hoverId && (right.gesture === "POINT" || pinching));
     if (beam.active) {
       beam.x1 = right.screenX;
       beam.y1 = right.screenY;

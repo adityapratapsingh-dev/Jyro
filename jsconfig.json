@@ -33,6 +33,7 @@
     "static/scene/kinetic-schema.js",
     "static/scene/holo-shelf.js",
     "static/scene/holo-bin.js",
-    "static/ui/shelf-overlay.js"
+    "static/ui/shelf-overlay.js",
+    "src/tracking/handFilter.ts"
   ]
 }
