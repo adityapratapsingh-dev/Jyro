@@ -7,6 +7,13 @@ export const SHELF_BAYS = 6;
 export const SHELF_VISIBLE_AT = 0.05;
 export const SHELF_LEFT_CLOSE_RATIO = 0.68;
 export const SHELF_CLOSE_HOLD_MS = 500;
+export const SHELF_BOTTOM_CLEARANCE = 160;
+export function shelfBottomClearance(height) {
+    return Math.min(160, Math.max(140, height * 0.2));
+}
+export function shelfBayLimit(height) {
+    return Math.max(0, height - shelfBottomClearance(height));
+}
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const clamp = (value, lo, hi) => Math.min(hi, Math.max(lo, value));
 const damp = (current, target, lambda, dt) => target + (current - target) * Math.exp(-lambda * Math.max(0, dt));

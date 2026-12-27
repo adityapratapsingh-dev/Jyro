@@ -27,8 +27,8 @@ import {
 import { StarkManipulator } from "./scene/stark-manipulator.js";
 import { HoloShelf } from "./scene/holoShelf.js";
 import { HoloShelfOverlay } from "./ui/holoShelfOverlay.js";
-import { HoloBinView } from "./scene/holo-bin-view.js";
-import { BIN_ZONE, BinState, isBinToss } from "./scene/holo-bin.js";
+import { HoloBin, isFlickToBin } from "./scene/holoBin.js";
+import { HoloBinOverlay } from "./ui/holoBinOverlay.js";
 import { StarkHUD, formatXyz } from "./ui/stark-hud.js";
 import { HologramSynth } from "./audio/hologram-synth.js";
 import { applyPatchOps, PatchHistory, PatchError } from "./patch-apply.js";
@@ -138,7 +138,6 @@ const S = {
   integrity: 100,
   ar: false,
   sliceMode: false,
-  bursts: [],
   handLock: 0,
   lastDiagnosticAt: 0,
   lastTelemetryAt: 0,
@@ -265,12 +264,24 @@ const shelf = new HoloShelf({
   getDepth: viewDepth,
   capacity: 6,
 });
-const binState = new BinState({ capacity: 16 });
-const holoBin = new HoloBinView({ scene, camera, canvas: glCanvas, getDepth: viewDepth });
+const binUi = new HoloBinOverlay({ onUndo: () => undoLastTrash() });
+const holoBin = new HoloBin({
+  scene,
+  camera,
+  canvas: glCanvas,
+  overlay: binUi,
+  getDepth: viewDepth,
+  capacity: 16,
+  hooks: {
+    onPartTrashed: binPartTrashed,
+    onPartRestored: binPartRestored,
+  },
+});
 S.shelf = shelf;
 S.shelfUi = shelfUi;
 S.bin = holoBin;
-S.binState = binState;
+S.binUi = binUi;
+S.binState = holoBin;
 
 // slow drifting motes: they give the empty space depth and parallax while the
 // view orbits, at the cost of one draw call
@@ -362,9 +373,11 @@ S.stark.manipulator = new StarkManipulator({
     onGrab: starkGrab,
     onRelease: starkRelease,
     onReassemble: starkReassemble,
-    onReassembleAll: () => S.shelf?.ejectAll?.(),
+    onReassembleAll: () => {
+      S.shelf?.ejectAll?.();
+      S.bin?.restoreAll?.(performance.now());
+    },
     onScrub: starkScrub,
-    onToss: starkToss,
     onBimanual: starkBimanual,
     onDrop: starkDrop,
     onSnap: starkSnap,
@@ -1828,9 +1841,10 @@ function starkRelease(info) {
 }
 
 function reassembleAllParts() {
+  const restored = S.bin?.restoreAll?.(performance.now()) || 0;
   const parked = S.shelf?.ejectAll?.() || 0;
   const moved = S.stark.manipulator?.reassembleAll() || 0;
-  return parked + moved;
+  return restored + parked + moved;
 }
 
 function starkReassemble(id) {
@@ -2184,78 +2198,40 @@ function submitJarvis(text) {
 
 /* -------------------------------------------------------- trash particles */
 
-function spawnShatter(position, color = "#7ffcff") {
-  const count = 46;
-  const positions = new Float32Array(count * 3);
-  const velocities = new Float32Array(count * 3);
-  for (let i = 0; i < count; i += 1) {
-    const a = Math.random() * Math.PI * 2;
-    const b = Math.acos(2 * Math.random() - 1);
-    const speed = 0.8 + Math.random() * 2.5;
-    velocities[i * 3] = Math.sin(b) * Math.cos(a) * speed;
-    velocities[i * 3 + 1] = Math.cos(b) * speed + 0.6;
-    velocities[i * 3 + 2] = Math.sin(b) * Math.sin(a) * speed;
-  }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  const material = new THREE.PointsMaterial({
-    color: new THREE.Color(color), size: 0.06, transparent: true, opacity: 0.95,
-    blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
-  });
-  const points = new THREE.Points(geometry, material);
-  points.position.copy(position);
-  points.frustumCulled = false;
-  scene.add(points);
-  S.bursts.push({ points, geometry, material, velocities, life: 0.9, age: 0 });
+function binPartTrashed(partName) {
+  toast(`${partName} disintegrated — Ctrl+Z to restore`, "warn", 3200);
+  speech.say("Part discarded.");
+  setJarvisTranscript(`Part ${partName.replace(/-/g, " ")} discarded.`, false);
 }
 
-function updateBursts(dt) {
-  for (let i = S.bursts.length - 1; i >= 0; i -= 1) {
-    const burst = S.bursts[i];
-    burst.age += dt;
-    const attr = burst.geometry.getAttribute("position");
-    const arr = attr.array;
-    for (let p = 0; p < arr.length; p += 3) {
-      burst.velocities[p + 1] -= 2.2 * dt;
-      arr[p] += burst.velocities[p] * dt;
-      arr[p + 1] += burst.velocities[p + 1] * dt;
-      arr[p + 2] += burst.velocities[p + 2] * dt;
-    }
-    attr.needsUpdate = true;
-    burst.material.opacity = Math.max(0, 1 - burst.age / burst.life);
-    if (burst.age >= burst.life) {
-      scene.remove(burst.points);
-      burst.geometry.dispose();
-      burst.material.dispose();
-      S.bursts.splice(i, 1);
-    }
+function binPartRestored(partName) {
+  toast(`Restored ${partName}`, "", 2200);
+  setJarvisTranscript(`Part ${partName.replace(/-/g, " ")} restored.`, false);
+}
+
+function undoLastTrash() {
+  const entry = S.bin?.undoLastTrash?.(performance.now());
+  if (!entry) {
+    toast("Nothing to restore", "warn", 1600);
+    return false;
   }
+  updateUndoUi();
+  return true;
 }
 
 function trashPart(id, velocity = null, at = null, { effect = "trash" } = {}) {
   if (!S.compiled || !S.holoBlueprint) return false;
   const part = findPart(S.compiled, id);
-  if (!part) return false;
+  if (!part || part.holder.userData.trashed) return false;
   const before = liveBlueprint() || S.holoBlueprint;
   S.stark.history.record(before, { affected: [id], label: `trash ${id}` });
   jarvisSnapshot(`Discarded ${id}`);
   shelf.remove(id);
-  const position = new THREE.Vector3();
-  part.holder.getWorldPosition(position);
-  spawnShatter(at || position, S.holoVfx?.palette?.accent || "#7ffcff");
-  const removedSprites = new Set();
-  part.holder.traverse((node) => { if (node.isSprite) removedSprites.add(node); });
-  const parent = part.holder.parent;
-  if (parent) parent.remove(part.holder);
-  disposeGroup(part.holder);
-  S.compiled.parts = S.compiled.parts.filter((p) => p.id !== id);
-  S.compiled.sprites = (S.compiled.sprites || []).filter((sprite) => !removedSprites.has(sprite));
-  S.holoBlueprint = {
-    ...S.holoBlueprint,
-    parts: (S.holoBlueprint.parts || []).filter((p) => p.id !== id)
-      .map((p) => (p.parentId === id ? { ...p, parentId: null } : p)),
-  };
-  S.stark.manipulator?.setCompiled(S.compiled);
+  const disposed = holoBin.trash(part, {
+    now: performance.now(),
+    velocity: velocity && Number.isFinite(velocity.speed) ? velocity : null,
+  });
+  if (!disposed) return false;
   S.stark.hovered = null;
   S.stark.selected = null;
   S.stark.callout = null;
@@ -2264,10 +2240,7 @@ function trashPart(id, velocity = null, at = null, { effect = "trash" } = {}) {
   if (effect && typeof S.stark.synth[effect] === "function") S.stark.synth[effect]();
   else S.stark.synth.trash();
   updateUndoUi();
-  const speed = velocity ? ` · ${Math.round(Math.hypot(velocity.x, velocity.y) / 100) / 10} u/s` : "";
-  toast(`Trashed ${id}${speed} — Z to undo`, "warn", 3200);
-  speech.say("Part discarded.");
-  setJarvisTranscript(`Part ${id.replace(/-/g, " ")} discarded.`, false);
+  void at;
   return true;
 }
 
@@ -2280,29 +2253,37 @@ function starkDrop(id, point, velocity) {
   if (!point) return null;
   const width = glCanvas.clientWidth || 1;
   const height = glCanvas.clientHeight || 1;
-  if (holoBin.contains(point.x, point.y) || isBinToss(point, velocity, width, height)) {
+  const bay = shelf.visible ? shelf.hitTest(point.x, point.y) : -1;
+  if (bay >= 0 && !shelf.has(bay) && parkOnShelf(id, bay)) return "shelf";
+  if (holoBin.contains(point.x, point.y, width, height)) {
     disposeToBin(id, velocity);
     return "bin";
   }
-  if (shelf.visible) {
-    const bay = shelf.hitTest(point.x, point.y);
-    if (bay >= 0 && !shelf.has(bay)) {
-      parkOnShelf(id, bay);
-      return "shelf";
+  const tracked = holoBin.releaseVelocity();
+  const fallback = velocity
+    ? {
+      x: velocity.x / width,
+      y: velocity.y / height,
+      speed: Math.hypot(velocity.x / width, velocity.y / height),
     }
+    : null;
+  const screenVelocity = tracked.speed > 0 ? tracked : fallback;
+  const shelfHover = shelf.visible && shelf.hitTest(point.x, point.y) >= 0;
+  if (isFlickToBin({
+    point,
+    velocity: screenVelocity,
+    layout: holoBin.getLayout(width, height),
+    shelfHover,
+  })) {
+    disposeToBin(id, screenVelocity);
+    return "bin";
   }
   return null;
 }
 
 function disposeToBin(id, velocity = null) {
   if (!S.compiled) return false;
-  const at = holoBin.worldPosition.clone();
-  const disposed = trashPart(id, velocity, at, { effect: "vortexShatter" });
-  if (disposed) {
-    binState.dispose({ id, velocity: velocity ? { ...velocity } : null });
-    holoBin.update({ active: true, proximity: 1 }, 1 / 60);
-  }
-  return disposed;
+  return trashPart(id, velocity, null, { effect: "vortexShatter" });
 }
 
 function parkOnShelf(partId, bay = -1) {
@@ -2361,13 +2342,6 @@ function onShelfBayClick(index) {
   toast("Pinch a part or select one before storing it", "warn", 2200);
 }
 
-function starkToss(id, velocity, point = null) {
-  const width = glCanvas.clientWidth || 1;
-  const height = glCanvas.clientHeight || 1;
-  if (isBinToss(point, velocity, width, height)) return disposeToBin(id, velocity);
-  return trashPart(id, velocity);
-}
-
 function starkSnap(id) {
   S.stark.synth.socketLock();
   toast(`Socket lock · ${id}`, "", 1500);
@@ -2396,6 +2370,9 @@ function updateHoloShelfInteraction(now, dt) {
     viewportWidth: width,
     viewportHeight: height,
   });
+  if (holding && right) {
+    holoBin.sampleFinger(right.screenX, right.screenY, width, height, now);
+  }
   if (!right || holding || !shelf.visible || !right.pinching) return;
   const bay = shelf.hover.bay;
   if (bay >= 0 && shelf.has(bay)) retrieveFromShelf(bay);
@@ -2416,15 +2393,13 @@ function updateShelfAndBin(now, dt) {
     });
   }
   S.stark.hud.setRightInset(shelf.visible ? 190 : 0);
-  let proximity = 0;
-  if (right) {
-    const bx = width * (BIN_ZONE.x + BIN_ZONE.radius * 0.5);
-    const by = height * (BIN_ZONE.y + BIN_ZONE.radius * 0.5);
-    proximity = clamp(1 - Math.hypot(right.screenX - bx, right.screenY - by) / (Math.min(width, height) * 0.34), 0, 1);
-  }
-  binState.setActive(holding, holding ? proximity : 0);
-  holoBin.update({ active: holding, proximity: holding ? proximity : 0 }, dt);
-  holoBin.group.visible = !!S.generated;
+  holoBin.update(now, dt, {
+    holding,
+    right,
+    width,
+    height,
+    enabled: !!S.generated,
+  });
 }
 
 function starkBimanual(value) {
@@ -3151,7 +3126,7 @@ function syncSlice() {
 function clearModelView() {
   shelf.clear();
   shelf.close();
-  binState.clear();
+  holoBin.clear();
   S.stark.manipulator?.reattachAll();
   disposeGroup(modelGroup);
   S.compiled = null;
@@ -3187,7 +3162,7 @@ function loadHologram(blueprint, vfx, {
 
   shelf.clear();
   shelf.close();
-  binState.clear();
+  holoBin.clear();
   enableHolo();
   S.isolateRestore?.();
   S.isolateRestore = null;
@@ -3473,6 +3448,9 @@ async function sendCommand(raw) {
 function liveBlueprint() {
   if (!S.holoBlueprint) return null;
   const base = JSON.parse(JSON.stringify(S.holoBlueprint));
+  base.parts = (base.parts || []).filter(
+    (part) => !findPart(S.compiled, part.id)?.holder?.userData?.trashed,
+  );
   for (const part of base.parts || []) {
     const live = findPart(S.compiled, part.id);
     if (!live || !live.holder.userData.manipulated) continue;
@@ -3708,7 +3686,7 @@ function backToDrawing() {
   S.stark.history.clear();
   shelf.clear();
   shelf.close();
-  binState.clear();
+  holoBin.clear();
   updateUndoUi();
   S.stark.hovered = null;
   S.stark.selected = null;
@@ -3977,7 +3955,6 @@ function animate(now) {
     }
   }
 
-  updateBursts(dt);
   updateDiagnosticHud(now);
   updateJarvisLevel(now, dt);
   if (now - S.lastTelemetryAt > 150) {
@@ -4565,7 +4542,10 @@ document.addEventListener("keydown", (e) => {
   if (toolIndex >= 0) setTool(TOOLS[toolIndex].id, false);
   else if (k === "c") clearStrokes();
   else if (k === "z") {
-    if (!e.shiftKey && S.generated && S.holo && S.stark.history.canUndo()) undoPatch();
+    if ((e.ctrlKey || e.metaKey) && S.bin?.canUndo) {
+      e.preventDefault();
+      undoLastTrash();
+    } else if (!e.shiftKey && S.generated && S.holo && S.stark.history.canUndo()) undoPatch();
     else if (e.shiftKey) redoStroke();
     else undo();
   }
