@@ -9,6 +9,15 @@ export const SHELF_BAYS = 6;
 export const SHELF_VISIBLE_AT = 0.05;
 export const SHELF_LEFT_CLOSE_RATIO = 0.68;
 export const SHELF_CLOSE_HOLD_MS = 500;
+export const SHELF_BOTTOM_CLEARANCE = 160;
+
+export function shelfBottomClearance(height: number): number {
+  return Math.min(160, Math.max(140, height * 0.2));
+}
+
+export function shelfBayLimit(height: number): number {
+  return Math.max(0, height - shelfBottomClearance(height));
+}
 
 export type ShelfHoverMode = "none" | "drop" | "occupied" | "grab";
 

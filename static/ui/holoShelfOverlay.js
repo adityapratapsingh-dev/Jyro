@@ -1,5 +1,7 @@
 /* Minimal right-edge staging rail. The manager decides what is open and what
    is hovered; this class only paints the edge, six frames and their labels. */
+import { binLayoutForViewport } from "./holoBinOverlay.js";
+import { shelfBayLimit, } from "../scene/holoShelf.js";
 const BAY_COUNT = 6;
 const clamp = (value, lo, hi) => Math.min(hi, Math.max(lo, value));
 export class HoloShelfOverlay {
@@ -13,6 +15,7 @@ export class HoloShelfOverlay {
     lastOccupied = -1;
     lastHover = -1;
     lastHoverMode = "none";
+    lastPadding = -1;
     constructor({ capacity = BAY_COUNT, onActivate } = {}) {
         this.el = document.createElement("aside");
         this.el.id = "holo-shelf";
@@ -65,7 +68,22 @@ export class HoloShelfOverlay {
         this.el.setAttribute("aria-hidden", open ? "false" : "true");
     }
     update(bays, openAmount, hoverBay = -1, hoverMode = "none") {
+        this.syncBottomClearance();
         this.updateBays(bays, openAmount, hoverBay, hoverMode);
+    }
+    syncBottomClearance() {
+        if (typeof window === "undefined")
+            return;
+        const height = window.innerHeight;
+        if (!height)
+            return;
+        const bin = binLayoutForViewport(window.innerWidth, height);
+        const limit = Math.min(shelfBayLimit(height), bin.top - 10);
+        const padding = Math.max(0, Math.round(height - limit));
+        if (padding !== this.lastPadding) {
+            this.lastPadding = padding;
+            this.el.style.paddingBottom = `${padding}px`;
+        }
     }
     updateBays(bays, openAmount, hoverBay, hoverMode) {
         let occupied = 0;
@@ -121,13 +139,19 @@ export class HoloShelfOverlay {
         }
     }
     getBayBounds() {
+        this.syncBottomClearance();
+        const height = typeof window === "undefined" ? 0 : window.innerHeight;
+        const bin = height > 0 ? binLayoutForViewport(window.innerWidth, height) : null;
+        const limit = height > 0
+            ? Math.min(shelfBayLimit(height), bin ? bin.top - 10 : Infinity)
+            : Infinity;
         for (let i = 0; i < this.bays.length; i += 1) {
             const rect = this.bays[i].getBoundingClientRect();
             const target = this.bounds[i];
             target.x = rect.left;
             target.y = rect.top;
             target.width = rect.width;
-            target.height = rect.height;
+            target.height = Math.max(0, Math.min(rect.bottom, limit) - rect.top);
         }
         return this.bounds;
     }

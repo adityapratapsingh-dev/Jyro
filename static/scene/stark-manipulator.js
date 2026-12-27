@@ -109,7 +109,7 @@ export class StarkManipulator {
     for (const part of this.compiled?.parts || []) {
       const holder = part?.holder;
       const data = holder?.userData;
-      if (!holder || !data?.homeParent) continue;
+      if (!holder || !data?.homeParent || data.trashed) continue;
       if (holder.parent !== data.homeParent) data.homeParent.attach(holder);
       if (data.homePosition) holder.position.copy(data.homePosition);
       if (data.homeQuaternion) holder.quaternion.copy(data.homeQuaternion);
@@ -274,7 +274,7 @@ export class StarkManipulator {
       const id = object.userData?.partId;
       if (!id) continue;
       const part = findPart(this.compiled, id);
-      if (part && !part.holder.userData.shelfParked) return part;
+      if (part && !part.holder.userData.shelfParked && !part.holder.userData.trashed) return part;
     }
     return null;
   }
@@ -309,7 +309,7 @@ export class StarkManipulator {
   }
 
   _beginGrab(part, right, now) {
-    if (!part || !right) return false;
+    if (!part || !right || part.holder?.userData?.trashed) return false;
     const data = this._ensureHome(part);
     const holder = part.holder;
     const rigid = !!(right.hasHandQuat && right.handQuat?.isQuaternion);
@@ -537,8 +537,6 @@ export class StarkManipulator {
     const data = holder.userData;
     const info = this._fillInfo(part);
     const velocity = this.toss.velocity(now);
-    const center = { x: this.canvas.clientWidth / 2, y: this.canvas.clientHeight / 2 };
-    const tossed = grab.moved > 0.06 && this.toss.isToss({ now, center });
     const point = this.lastRight
       ? { x: this.lastRight.screenX, y: this.lastRight.screenY }
       : null;
@@ -548,8 +546,9 @@ export class StarkManipulator {
     const drop = point ? this.callbacks.onDrop?.(part.id, point, velocity) : null;
     if (drop) {
       const shelfDrop = drop === "shelf";
-      data.manipulated = shelfDrop;
-      data.animationPaused = shelfDrop;
+      const controlled = shelfDrop || drop === "bin";
+      data.manipulated = controlled;
+      data.animationPaused = controlled;
       if (!shelfDrop) setGhostVisibility(this.compiled, part.id, false, 0);
       this.extracted.delete(part.id);
       this.selectedId = null;
@@ -569,18 +568,6 @@ export class StarkManipulator {
     const snapRadius = this._snapRadius();
     const shouldSnap = snapDistance <= snapRadius;
     const barelyMoved = grab.moved < 0.03;
-
-    if (tossed && this.callbacks.onToss && !shouldSnap) {
-      data.manipulated = false;
-      data.animationPaused = false;
-      setGhostVisibility(this.compiled, part.id, false, 0);
-      this.extracted.delete(part.id);
-      this.grab = null;
-      this.toss.reset();
-      this.lastRight = null;
-      this.callbacks.onToss(part.id, velocity, point);
-      return;
-    }
 
     if (shouldSnap || barelyMoved) {
       this._queueReturn(part);
@@ -610,6 +597,7 @@ export class StarkManipulator {
     const ids = new Set(this.extracted);
     if (this.selectedId) ids.add(this.selectedId);
     for (const part of this.compiled?.parts || []) {
+      if (part?.holder?.userData?.trashed) continue;
       if (part?.holder?.parent !== part?.holder?.userData?.homeParent) ids.add(part.id);
     }
     for (const nodeId of ids) {
